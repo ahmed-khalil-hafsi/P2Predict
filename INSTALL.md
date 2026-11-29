@@ -23,6 +23,34 @@ Why the Mac needs it: macOS ships with Python 3.9, which is too old for P2Predic
 
 If you don't have an admin password on your Mac, ask IT to install **Python 3.12 from python.org** — this is a standard, signed installer. Then start at step 2.
 
+## Let your AI agent install it
+
+If your agent can run commands on your computer (Claude Code, Codex, Cursor, or Claude Desktop with a terminal tool), paste this into it:
+
+> *"Install P2Predict for me by following the 'Instructions for an AI agent' section of https://github.com/ahmed-khalil-hafsi/P2Predict/blob/main/INSTALL.md. Ask me before anything that needs an admin password."*
+
+It will ask you where to keep your models and which agent you want P2Predict in, then do the rest and check that it works.
+
+<details>
+<summary><b>Instructions for an AI agent</b> (people can skip this)</summary>
+
+You are installing P2Predict, a local MCP server, for a user who is probably not technical. Work in plain language, run one step at a time, and stop and ask before anything that needs admin rights or changes an existing config entry.
+
+1. **Ask two things:** where to keep models (default `~/P2Predict/models`, or `$HOME\P2Predict\models` on Windows) and which client to register P2Predict in (Claude Desktop, Claude Code, Cursor, VS Code or Codex).
+2. **Pick the route.** If `uv --version` works, use the uv route: the server command is `uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir <MODELS_DIR>`. Otherwise follow the Windows or Mac steps below to create `~/P2Predict/venv` and install `p2predict[mcp]` there; the server command is then that venv's `p2predict-mcp --models-dir <MODELS_DIR>`. Do not install uv on your own initiative; ask first.
+3. **Mac only:** check `brew list libomp`. If it is missing, follow Step 5 (Homebrew `libomp`). XGBoost cannot load without it.
+4. **Register it** with the user's client, using absolute paths (never `~` on Windows):
+   - Claude Code: `claude mcp add p2predict -- <server command>`
+   - Codex: `codex mcp add p2predict -- <server command>`
+   - Claude Desktop or Cursor: add a `p2predict` entry under `mcpServers` in the client's config file. Merge it into the existing JSON; never replace other servers. For the venv route, `p2predict-mcp --models-dir <MODELS_DIR> --print-config` prints the exact block.
+   - VS Code: tell the user to run **MCP: Add Server → Command (stdio)** and paste the server command.
+5. **Verify** before reporting success: start the server command once with `--help` (it should print usage), then ask the user to restart the client and ask it to list P2Predict models. An empty list is correct on a fresh install.
+6. **If something fails,** check the Troubleshooting section of this page before improvising. Common causes are a company proxy, an old Python, and (Apple Silicon) an Intel build of uv.
+
+</details>
+
+---
+
 > **A note on jargon.** *PowerShell* (Windows) / *Terminal* (Mac) is a window where you type commands instead of clicking. *Python* is the language P2Predict is written in — you'll never write any code. *MCP* is just the plug that lets Claude or an AI agent talk to programs on your computer.
 
 ---
@@ -230,40 +258,66 @@ If the file is empty or brand new, paste in the block you just copied. It looks 
 
 Save the file, then **quit Claude Desktop completely and reopen it**. On Mac that means **Cmd + Q**, not just closing the window.
 
-### Using Claude Code or Cursor instead?
+### Other agents: Claude Code, Cursor, VS Code, Codex
 
-Same server, different way to register it. For Claude Code, run this once (with your real path):
+Every agent below runs the same P2Predict server; only the way you register it differs. Each one has two routes:
+
+- **You followed the steps above:** point the agent at the P2Predict you installed (`~/P2Predict/venv/...`).
+- **No Python install at all:** if you have [uv](https://docs.astral.sh/uv/getting-started/installation/) (a small, free tool that fetches Python for you, no admin needed), the agent starts P2Predict straight from PyPI with `uvx`. The first start downloads Python 3.12 and P2Predict's maths libraries (a minute or two); after that it starts in seconds. On a Mac, the XGBoost helper from [Step 5](#step-5--install-the-xgboost-helper-mac-only) is still needed.
+
+You don't need to create the models folder first. P2Predict shows an empty list until you train your first model, and training creates the folder.
+
+On Windows, write `$HOME`, not `~`, in any command: PowerShell passes a `~` through unchanged and P2Predict would create a folder literally named `~`.
+
+### Using Claude Code instead?
 
 ```bash
 claude mcp add p2predict -- ~/P2Predict/venv/bin/p2predict-mcp --models-dir ~/P2Predict/models
 ```
 
-For Cursor and other clients, add the same JSON block through that client's own MCP settings screen.
+Or, with uv and no Python install:
+
+```bash
+claude mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir ~/P2Predict/models
+```
+
+### Using Cursor instead?
+
+**One click:** open [p2predict.com](https://p2predict.com/#agents) in a browser on the machine with Cursor and click **Add to Cursor**. It uses the uv route, so install uv first.
+
+**By hand:** in Cursor, open **Settings → MCP → Add new MCP server** (or edit `~/.cursor/mcp.json`) and add:
+
+```json
+{
+  "mcpServers": {
+    "p2predict": {
+      "command": "uvx",
+      "args": ["--python", "3.12", "--from", "p2predict[mcp]", "p2predict-mcp", "--models-dir", "${userHome}/P2Predict/models"]
+    }
+  }
+}
+```
+
+Cursor fills in `${userHome}` with your home folder on both Mac and Windows. If you installed P2Predict with the steps above instead, paste the block that `--print-config` printed.
+
+### Using VS Code (GitHub Copilot) instead?
+
+Open the Command Palette (**Ctrl+Shift+P**, or **Cmd+Shift+P** on a Mac), run **MCP: Add Server**, choose **Command (stdio)**, paste the command below with your real models folder, and name it `p2predict`:
+
+```bash
+uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir /Users/YOURNAME/P2Predict/models
+```
+
+(On Windows the folder looks like `C:\Users\YOURNAME\P2Predict\models`. If you installed P2Predict with the steps above, paste the path to `p2predict-mcp` from `--print-config` instead of `uvx ...`.)
 
 ### Using Codex instead?
 
 Codex (OpenAI's agent: the Codex command line, its IDE extension and the Codex app) registers P2Predict with one command. There's no config file to edit.
 
-**If you followed the steps above**, point Codex at the P2Predict you installed:
-
 **Mac:**
 
 ```bash
 codex mcp add p2predict -- ~/P2Predict/venv/bin/p2predict-mcp --models-dir ~/P2Predict/models
-```
-
-**Windows (PowerShell):**
-
-```powershell
-codex mcp add p2predict -- "$HOME\P2Predict\venv\Scripts\p2predict-mcp.exe" --models-dir "$HOME\P2Predict\models"
-```
-
-**Or skip installing Python entirely.** If you have [uv](https://docs.astral.sh/uv/getting-started/installation/) (a small, free tool that fetches Python for you, no admin needed), make a folder for your models and register P2Predict straight from PyPI:
-
-**Mac:**
-
-```bash
-mkdir -p ~/P2Predict/models
 ```
 
 ```bash
@@ -273,22 +327,20 @@ codex mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-m
 **Windows (PowerShell):**
 
 ```powershell
-New-Item -ItemType Directory -Force "$HOME\P2Predict\models"
+codex mcp add p2predict -- "$HOME\P2Predict\venv\Scripts\p2predict-mcp.exe" --models-dir "$HOME\P2Predict\models"
 ```
 
 ```powershell
 codex mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir "$HOME\P2Predict\models"
 ```
 
-(On Windows, write `$HOME`, not `~`: PowerShell passes a `~` through unchanged and P2Predict would create a folder literally named `~`.)
+The first command in each pair is for the steps above; the second is the uv route. Then check it: run `codex mcp list` and look for `p2predict`, or start Codex and ask *"Do you have P2Predict available? List any models you can see."*
 
-The first time Codex starts P2Predict, uv downloads Python 3.12 and P2Predict's maths libraries (a minute or two). After that it starts in seconds. On a Mac, the XGBoost helper from [Step 5](#step-5--install-the-xgboost-helper-mac-only) is still needed.
+If you see **`error: unexpected argument 'add' found`**, your Codex is too old to have `codex mcp add`. Update Codex, then run the command again.
 
-Then check it: run `codex mcp list` and look for `p2predict`, or start Codex and ask *"Do you have P2Predict available? List any models you can see."*
+### If the uv route fails
 
-Two things that trip people up:
-- **`error: unexpected argument 'add' found`** means your Codex is too old to have `codex mcp add`. Update Codex, then run the command again.
-- **On an Apple Silicon Mac, a uv installed through an old Intel Python** (`pip install uv` into the Python 3.9 that ships with macOS) asks for Intel-only packages and fails with an `llvmlite` error mentioning Python versions `<3.10`. Install uv with its official installer instead, then run the command again.
+**On an Apple Silicon Mac, a uv installed through an old Intel Python** (`pip install uv` into the Python 3.9 that ships with macOS) asks for Intel-only packages and fails with an `llvmlite` error mentioning Python versions `<3.10`. Install uv with its official installer (or `brew install uv`) instead, then try again.
 
 ### Check it connected
 
