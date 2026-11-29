@@ -4,6 +4,10 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Fixed
+- **`what_if` no longer calls well-sampled findings "close to a guess".** A changed spec with a small share of overall importance was always labelled `quote` ("barely represented in this data … get a quote"), even when thousands of parts carried each value. Importance share measures how much a spec moves price across the catalogue, not how much data stands behind a comparison, so it broke whenever one spec dominates (vCPU count on cloud server prices). A low-importance change is now `quote` only when the compared values are actually rare in the model's training sample; on common values it is `caution` (`weak_signal_well_sampled`): the direction is solid, the size a guide. The `moderate` message also stopped claiming a spec is "moderately represented". See `research/whatif_reliability_flag.md`.
+- **`what_if` on a true/false spec no longer crashes the MCP tool** with `Object of type bool is not JSON serializable`. The from/to values are now converted from NumPy scalars before serialisation.
+
 ## [v1.4.0] — 2026-12
 
 ### Changed
