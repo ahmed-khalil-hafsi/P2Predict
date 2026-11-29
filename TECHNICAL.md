@@ -29,11 +29,10 @@ See [`examples/example.csv`](examples/example.csv) for a working dataset.
 ## Install
 
 ```bash
-pip install p2predict            # core: CLI + Python API
-pip install "p2predict[mcp]"     # adds the MCP server for AI agents
+pip install p2predict            # CLI, Python API and the MCP server for AI agents
 ```
 
-Quote the extra — zsh (the macOS default shell) globs unquoted square brackets and fails with `no matches found`.
+Since v1.4.0 the MCP server is a core dependency. The old `p2predict[mcp]` extra still installs (it is now empty); quote it on a Mac, where zsh globs unquoted square brackets and fails with `no matches found`.
 
 From a clone:
 
@@ -47,7 +46,7 @@ pip install -e ".[dev,mcp]"    # development with all extras
 
 The primary interface. See [INSTALL.md](INSTALL.md) for client setup.
 
-Entry point: `p2predict-mcp --models-dir /path/to/models`
+Entry point: `p2predict mcp --models-dir /path/to/models` (`p2predict-mcp` is the same server under its older name). Registries and the no-install route run it as `uvx p2predict mcp ...`.
 
 `p2predict-mcp --print-config` emits a ready-to-paste client config for the running install — absolute command path (MCP clients don't inherit `PATH`) with JSON escaping handled, so it is also the reliable way for an agent to register the server on a user's machine.
 

@@ -1544,9 +1544,16 @@ def _print_config(models_dir: Path) -> None:
     print(f"Then quit Claude Desktop {quit_hint} and reopen it.")
 
 
-def main():
+def main(argv: list[str] | None = None, prog: str | None = None):
+    """Start the MCP server.
+
+    Reached as ``p2predict mcp ...`` (``p2predict.cli.entry``) or through the
+    ``p2predict-mcp`` alias, so ``argv``/``prog`` let the dispatcher pass the
+    arguments after ``mcp`` and keep ``--help`` naming the command typed.
+    """
     parser = argparse.ArgumentParser(
-        description="P2Predict MCP server — parametric price benchmarking for AI agents"
+        prog=prog,
+        description="P2Predict MCP server — parametric price benchmarking for AI agents",
     )
     parser.add_argument(
         "--models-dir",
@@ -1566,9 +1573,12 @@ def main():
             "(absolute paths, correctly escaped) and exit."
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    models_dir = Path(args.models_dir).resolve()
+    # expanduser: MCP clients start the server without a shell, so a "~" in a
+    # client config or registry entry arrives literally. Without this it would
+    # become a folder named "~" in whatever directory the client started in.
+    models_dir = Path(args.models_dir).expanduser().resolve()
 
     if args.print_config:
         _print_config(models_dir)
