@@ -37,7 +37,7 @@ It will ask you where to keep your models and which agent you want P2Predict in,
 You are installing P2Predict, a local MCP server, for a user who is probably not technical. Work in plain language, run one step at a time, and stop and ask before anything that needs admin rights or changes an existing config entry.
 
 1. **Ask two things:** where to keep models (default `~/P2Predict/models`, or `$HOME\P2Predict\models` on Windows) and which client to register P2Predict in (Claude Desktop, Claude Code, Cursor, VS Code or Codex).
-2. **Pick the route.** If `uv --version` works, use the uv route: the server command is `uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir <MODELS_DIR>`. Otherwise follow the Windows or Mac steps below to create `~/P2Predict/venv` and install `p2predict[mcp]` there; the server command is then that venv's `p2predict-mcp --models-dir <MODELS_DIR>`. Do not install uv on your own initiative; ask first.
+2. **Pick the route.** If `uv --version` works, use the uv route: the server command is `uvx --python 3.12 p2predict mcp --models-dir <MODELS_DIR>`. Otherwise follow the Windows or Mac steps below to create `~/P2Predict/venv` and install `p2predict` there; the server command is then that venv's `p2predict-mcp --models-dir <MODELS_DIR>`. Do not install uv on your own initiative; ask first.
 3. **Mac only:** check `brew list libomp`. If it is missing, follow Step 5 (Homebrew `libomp`). XGBoost cannot load without it.
 4. **Register it** with the user's client, using absolute paths (never `~` on Windows):
    - Claude Code: `claude mcp add p2predict -- <server command>`
@@ -105,7 +105,7 @@ cd $HOME\P2Predict
 ```
 
 ```powershell
-.\venv\Scripts\pip.exe install "p2predict[mcp]"
+.\venv\Scripts\pip.exe install p2predict
 ```
 
 This takes 1–3 minutes and prints a lot of scrolling text. The last line should say `Successfully installed ...` with a long list.
@@ -163,7 +163,7 @@ The second command takes a few seconds and prints nothing. Silence means success
 ## Step 4 — Install P2Predict
 
 ```bash
-~/P2Predict/venv/bin/pip install "p2predict[mcp]"
+~/P2Predict/venv/bin/pip install p2predict
 ```
 
 This downloads P2Predict and everything it needs. It takes 1–3 minutes and prints a lot of scrolling text. The last line should say `Successfully installed ...` with a long list.
@@ -278,7 +278,7 @@ claude mcp add p2predict -- ~/P2Predict/venv/bin/p2predict-mcp --models-dir ~/P2
 Or, with uv and no Python install:
 
 ```bash
-claude mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir ~/P2Predict/models
+claude mcp add p2predict -- uvx --python 3.12 p2predict mcp --models-dir ~/P2Predict/models
 ```
 
 ### Using Cursor instead?
@@ -292,7 +292,7 @@ claude mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-
   "mcpServers": {
     "p2predict": {
       "command": "uvx",
-      "args": ["--python", "3.12", "--from", "p2predict[mcp]", "p2predict-mcp", "--models-dir", "${userHome}/P2Predict/models"]
+      "args": ["--python", "3.12", "p2predict", "mcp", "--models-dir", "${userHome}/P2Predict/models"]
     }
   }
 }
@@ -305,7 +305,7 @@ Cursor fills in `${userHome}` with your home folder on both Mac and Windows. If 
 Open the Command Palette (**Ctrl+Shift+P**, or **Cmd+Shift+P** on a Mac), run **MCP: Add Server**, choose **Command (stdio)**, paste the command below with your real models folder, and name it `p2predict`:
 
 ```bash
-uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir /Users/YOURNAME/P2Predict/models
+uvx --python 3.12 p2predict mcp --models-dir /Users/YOURNAME/P2Predict/models
 ```
 
 (On Windows the folder looks like `C:\Users\YOURNAME\P2Predict\models`. If you installed P2Predict with the steps above, paste the path to `p2predict-mcp` from `--print-config` instead of `uvx ...`.)
@@ -321,7 +321,7 @@ codex mcp add p2predict -- ~/P2Predict/venv/bin/p2predict-mcp --models-dir ~/P2P
 ```
 
 ```bash
-codex mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir ~/P2Predict/models
+codex mcp add p2predict -- uvx --python 3.12 p2predict mcp --models-dir ~/P2Predict/models
 ```
 
 **Windows (PowerShell):**
@@ -331,7 +331,7 @@ codex mcp add p2predict -- "$HOME\P2Predict\venv\Scripts\p2predict-mcp.exe" --mo
 ```
 
 ```powershell
-codex mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir "$HOME\P2Predict\models"
+codex mcp add p2predict -- uvx --python 3.12 p2predict mcp --models-dir "$HOME\P2Predict\models"
 ```
 
 The first command in each pair is for the steps above; the second is the uv route. Then check it: run `codex mcp list` and look for `p2predict`, or start Codex and ask *"Do you have P2Predict available? List any models you can see."*
@@ -405,13 +405,13 @@ Claude picks the right tool for your question automatically. You never call thes
 **Mac:**
 
 ```bash
-~/P2Predict/venv/bin/pip install --upgrade "p2predict[mcp]"
+~/P2Predict/venv/bin/pip install --upgrade p2predict
 ```
 
 **Windows:**
 
 ```powershell
-& "$HOME\P2Predict\venv\Scripts\pip.exe" install --upgrade "p2predict[mcp]"
+& "$HOME\P2Predict\venv\Scripts\pip.exe" install --upgrade p2predict
 ```
 
 (The leading `&` is PowerShell's way of running a program from a quoted path. It's required — don't drop it.)
@@ -430,7 +430,7 @@ Find your exact error message below.
 
 ### `zsh: no matches found: p2predict[mcp]` (Mac)
 
-You left out the quotation marks. Use `"p2predict[mcp]"`, with the quotes.
+Older instructions install `p2predict[mcp]`, and on a Mac the square brackets need quotation marks: `"p2predict[mcp]"`. Since v1.4.0 the MCP server is included, so plain `pip install p2predict` is enough.
 
 ### `error: externally-managed-environment` (Mac)
 
@@ -459,7 +459,7 @@ You installed too **new** a version of Python — the big yellow button on pytho
    Remove-Item -Recurse -Force $HOME\P2Predict\venv
    py -3.12 -m venv $HOME\P2Predict\venv
    cd $HOME\P2Predict
-   .\venv\Scripts\pip.exe install "p2predict[mcp]"
+   .\venv\Scripts\pip.exe install p2predict
    ```
 
    **Mac:**
@@ -467,7 +467,7 @@ You installed too **new** a version of Python — the big yellow button on pytho
    ```bash
    rm -rf ~/P2Predict/venv
    python3.12 -m venv ~/P2Predict/venv
-   ~/P2Predict/venv/bin/pip install "p2predict[mcp]"
+   ~/P2Predict/venv/bin/pip install p2predict
    ```
 
 Check what you have with `python --version` (Mac: `python3 --version`). Anything from 3.11 to 3.14 works; newer does not yet.
@@ -521,7 +521,7 @@ To make it work on the company network, you'll need one of two things from your 
 - If they give you an **internal mirror address**, add it to the install command like this (Windows shown, with your real address):
 
   ```powershell
-  .\venv\Scripts\pip.exe install --index-url https://your-company-mirror/simple "p2predict[mcp]"
+  .\venv\Scripts\pip.exe install --index-url https://your-company-mirror/simple p2predict
   ```
 
 - If they give you a **proxy address**, set it first, then re-run the normal install in the *same* window:

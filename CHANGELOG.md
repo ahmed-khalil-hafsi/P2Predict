@@ -4,6 +4,15 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [v1.4.0] — 2026-12
+
+### Changed
+- **The MCP server is now part of the core install, and `p2predict mcp` starts it.** `mcp` moved from the `[mcp]` extra into the main dependencies, so `pip install p2predict` is enough, and `uvx p2predict mcp --models-dir DIR` runs the server with no Python install. MCP registries launch PyPI servers as `uvx <package> ...`, so this is also what lets P2Predict's entry in the official MCP registry carry a working install command. Nothing existing breaks: `pip install "p2predict[mcp]"` still works (the extra is kept, now empty), `p2predict-mcp` is still the same server, and every other `p2predict` argument reaches the prediction CLI exactly as before. Starting the server does not load the interactive CLI, and the CLI does not load the MCP SDK.
+
+### Fixed
+- **`--models-dir` now expands `~`.** MCP clients start the server without a shell, so a `~/P2Predict/models` in a client config or registry entry used to reach P2Predict literally and become a folder named `~` inside whatever directory the client started in. It now resolves to the home folder.
+- **`uv.lock` resolved numba 0.53 / llvmlite 0.36, which only install on Python before 3.10,** so `uv sync` failed on every supported Python. A `[tool.uv]` constraint (`numba>=0.60`) fixes the lock; it does not change the published dependencies, and pip and `uvx` installs were never affected.
+
 ## [v1.3.0] — 2026-11
 
 ### Changed

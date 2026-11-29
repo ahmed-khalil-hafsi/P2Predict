@@ -423,7 +423,11 @@ class _PredictCommand(click.Command):
         return super().parse_args(ctx, args)
 
 
-@click.command(cls=_PredictCommand)
+@click.command(
+    cls=_PredictCommand,
+    epilog="To start the MCP server for an AI agent, run "
+           "`p2predict mcp --models-dir DIR` (`p2predict mcp --help` for options).",
+)
 @click.version_option(package_name="p2predict", message="%(prog)s %(version)s")
 @click.option("-m", "--model", type=click.Path(exists=True),
               help="Path to the trained model file (.model)")
