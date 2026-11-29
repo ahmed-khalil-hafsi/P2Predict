@@ -114,3 +114,27 @@ the only one whose safety currently depends on the agent rather than the data.
 The fix reuses machinery that already exists, adds no new tunables, and closes
 the gap for the weaker models that production deployments may put in front of
 it. Recommend scheduling the core change as a small, self-contained follow-up.
+
+## Addendum (Nov 2026): importance share is not sample size
+
+Flag (a) used a feature's importance *share* as a proxy for "its direction rests
+on few parts". On the 150-part battery catalogue the two coincided. On the
+cloud-compute case study (19,441 server prices) they do not: vCPU count takes
+~71% of importance, so region, provider and CPU vendor all read `weak` although
+each value has thousands of servers behind it. Every one of those what-ifs came
+back `quote` with "barely represented in this data … close to a guess", while a
+direct like-for-like comparison confirmed the model's numbers (ARM vs Intel
+−20.5% vs −19.8% measured; Frankfurt +16.5% vs +19.5%; AWS→Azure +0.4% vs 0%).
+
+The fix keeps the importance signal but checks representation directly, on the
+random training sample the model already stores for SHAP (`background_X`):
+
+* A `weak` change whose compared values are **rare** (a category under 5% of the
+  sample, or a number outside its 5th–95th percentile) is still `quote`, and the
+  "barely represented" sentence is now literally true.
+* A `weak` change on **common** values becomes `caution`
+  (`weak_signal_well_sampled`): the direction is solid, the size is a guide.
+  It does not become `trust`, because a well-sampled but low-importance spec can
+  still carry a confounded effect (the battery study's temperature-grade quirk).
+* Sign-flip still outranks it. The `moderate` message no longer claims the spec
+  is "moderately represented"; it says the spec is a moderate price driver.

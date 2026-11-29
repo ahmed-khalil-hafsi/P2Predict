@@ -475,6 +475,82 @@ def test_multiple_changed_features_take_worst_signal():
 
 
 # ---------------------------------------------------------------------------
+# Weak importance share is not the same as thin data. On the cloud-compute
+# case study, vCPU count takes ~70% of importance, so region, provider and CPU
+# vendor all read "weak" despite thousands of servers per value, and every
+# one of those what-ifs used to say "close to a guess — get a quote".
+# ---------------------------------------------------------------------------
+
+
+def test_weak_signal_on_well_sampled_values_is_caution_not_quote():
+    """ARM vs Intel on the cloud model: -20%, confirmed by direct comparison."""
+    r = _whatif(-20.5, {"cpu_vendor": -0.23}, 0.0)
+    verdict, reason, say = assess_reliability(
+        r, {"cpu_vendor": "weak"}, well_sampled={"cpu_vendor"}
+    )
+    assert verdict == "caution"
+    assert reason == "weak_signal_well_sampled"
+    assert "close to a guess" not in say
+    assert "direction is solid" in say
+
+
+def test_weak_signal_on_rare_values_is_still_quote():
+    r = _whatif(30.0, {"obscure_spec": 0.2}, 0.0)
+    verdict, reason, say = assess_reliability(
+        r, {"obscure_spec": "weak"}, well_sampled=set()
+    )
+    assert verdict == "quote"
+    assert reason == "weak_signal"
+    assert "barely represented" in say
+
+
+def test_well_sampled_weak_change_still_loses_to_sign_flip():
+    """Being common in the data does not excuse a backwards direction."""
+    r = _whatif(-1.1, {"metro": 0.0144}, -0.0249)
+    verdict, reason, _ = assess_reliability(r, {"metro": "weak"}, well_sampled={"metro"})
+    assert verdict == "quote"
+    assert reason == "sign_flip"
+
+
+def test_quote_names_only_the_rare_weak_features():
+    r = _whatif(15.0, {"metro": 0.1, "obscure": 0.05}, 0.0)
+    verdict, reason, say = assess_reliability(
+        r, {"metro": "weak", "obscure": "weak"}, well_sampled={"metro"}
+    )
+    assert (verdict, reason) == ("quote", "weak_signal")
+    assert "'obscure'" in say and "metro" not in say
+
+
+def test_well_represented_categorical_and_numeric():
+    from p2predict.whatif import _well_represented
+
+    bg = pd.DataFrame({
+        "vendor": ["Intel"] * 60 + ["AMD"] * 37 + ["ARM"] * 3,
+        "pins": list(range(100)),
+    })
+    assert _well_represented("vendor", ("Intel", "AMD"), bg, "Categorical")
+    assert not _well_represented("vendor", ("Intel", "ARM"), bg, "Categorical")  # 3 < 5%
+    assert _well_represented("pins", (20, 80), bg, "Numerical")
+    assert not _well_represented("pins", (20, 99), bg, "Numerical")  # beyond p95
+    assert not _well_represented("vendor", ("Intel", "AMD"), None, "Categorical")
+    assert not _well_represented("missing", ("x",), bg, "Categorical")
+
+
+def test_whatif_dict_is_json_safe_for_true_false_specs():
+    """A what-if on a bool spec crashed the MCP tool: the from/to values are
+    numpy.bool_, which json cannot encode."""
+    import json
+
+    from p2predict.model_utils import whatif_to_dict
+
+    r = _whatif(16.5, {"local_ssd": 0.15}, 0.0)
+    r.changes = {"local_ssd": (np.bool_(False), np.bool_(True)), "vcpus": (np.int64(8), np.float64(16.0))}
+    out = json.loads(json.dumps(whatif_to_dict(r)))
+    assert out["changes"]["local_ssd"] == {"from": False, "to": True}
+    assert out["changes"]["vcpus"] == {"from": 8, "to": 16.0}
+
+
+# ---------------------------------------------------------------------------
 # Reliability plumbing — populated only when importances are supplied, and it
 # reaches the serialized summary.
 # ---------------------------------------------------------------------------

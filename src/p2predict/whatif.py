@@ -72,6 +72,19 @@ INTERACTION_MATERIALITY_THRESHOLD = 0.05
 # mislabel a genuinely free concession as unstable.
 RELIABILITY_FLAT_PCT = 0.5
 
+# A spec's importance SHARE says how much it moves price across the whole
+# catalogue, not how much data stands behind a given comparison: when one spec
+# dominates (vCPU count is ~70% of cloud server prices), every other spec reads
+# "weak" even with thousands of parts per value. "Weak" alone therefore must not
+# mean "close to a guess". A weak spec only gets the 'quote' verdict when the
+# values being compared are also rare in the training data, judged on the
+# random training sample the model keeps for SHAP (``background_X``):
+#   * categorical: each value (from and to) is at least this share of the sample
+#   * numeric: both values sit inside this central range of the sample
+REPRESENTED_MIN_SHARE = 0.05
+REPRESENTED_MIN_COUNT = 3
+REPRESENTED_NUMERIC_QUANTILES = (0.05, 0.95)
+
 
 @dataclass
 class WhatIfResult:
@@ -127,8 +140,38 @@ def _importance_signals(
     return {f: feature_signal(pct.get(f, 0.0)) for f in features}
 
 
+def _well_represented(
+    feature: str,
+    values: tuple,
+    background_X: Optional[pd.DataFrame],
+    feature_type: Optional[str],
+) -> bool:
+    """True when every value in ``values`` is common in the training sample.
+
+    Unknown (no sample, or the column is missing from it) counts as NOT
+    represented, so the verdict falls back to the old, cautious behaviour.
+    """
+    if background_X is None or feature not in getattr(background_X, "columns", []):
+        return False
+    column = background_X[feature].dropna()
+    n = len(column)
+    if n == 0:
+        return False
+    if feature_type == "Numerical":
+        try:
+            lo, hi = np.quantile(column.astype(float), REPRESENTED_NUMERIC_QUANTILES)
+            return all(lo <= float(v) <= hi for v in values)
+        except (TypeError, ValueError):
+            return False
+    needed = max(REPRESENTED_MIN_COUNT, REPRESENTED_MIN_SHARE * n)
+    as_text = column.astype(str)
+    return all((as_text == str(v)).sum() >= needed for v in values)
+
+
 def assess_reliability(
-    result: "WhatIfResult", changed_signals: dict[str, str]
+    result: "WhatIfResult",
+    changed_signals: dict[str, str],
+    well_sampled: Optional[set[str]] = None,
 ) -> tuple[str, str, str]:
     """Judge how far to trust the direction of a what-if, from signals that
     are already computed — no ground-truth expected sign required.
@@ -137,14 +180,23 @@ def assess_reliability(
     'trust' | 'caution' | 'quote'. Worst-case wins; rules are checked from
     most to least severe:
 
-      1. weak-signal change  -> 'quote'  (direction rests on very few parts)
+      1. weak-signal change on rarely seen values
+                             -> 'quote'  (direction rests on very few parts)
       2. sign flip           -> 'quote'  (the spec you changed pushes the
                                            other way; the headline is a
                                            side-effect, not your change)
       3. interaction-dominant-> 'caution'(most of the move is knock-on
                                            effects, not the change itself)
-      4. moderate-signal     -> 'caution'(thinly sampled; directional only)
-      5. otherwise           -> 'trust'
+      4. weak-signal change on common values
+                             -> 'caution'(well sampled, but a small mover
+                                           overall: direction solid, size
+                                           directional)
+      5. moderate-signal     -> 'caution'(thinly sampled; directional only)
+      6. otherwise           -> 'trust'
+
+    ``well_sampled`` names the changed features whose compared values are
+    common in the training data (see ``_well_represented``). Omitted, every
+    weak feature is treated as rare, which is the pre-v1.4.1 behaviour.
 
     Rules 2 and 3 depend on a non-trivial delta; on an effectively flat move
     (|delta_pct| < RELIABILITY_FLAT_PCT) they are skipped so a genuinely free
@@ -161,8 +213,10 @@ def assess_reliability(
     sign_flip = material and direct != 0.0 and (direct > 0) != (result.delta > 0)
     interaction_dominant = material and abs(interaction) >= abs(direct)
 
-    if "weak" in signals:
-        weak = sorted(f for f, s in changed_signals.items() if s == "weak")
+    well_sampled = well_sampled or set()
+    weak_all = sorted(f for f, s in changed_signals.items() if s == "weak")
+    weak = [f for f in weak_all if f not in well_sampled]
+    if weak:
         return (
             "quote",
             "weak_signal",
@@ -186,14 +240,24 @@ def assess_reliability(
             "knock-on effects, not the spec you changed. Sanity-check it before "
             "you hold a supplier to it.",
         )
+    if weak_all:
+        return (
+            "caution",
+            "weak_signal_well_sampled",
+            f"'{', '.join(weak_all)}' moves the price less than the main specs, "
+            "but the values you compared are common in the data, so the "
+            "direction is solid. Treat the size as a guide and sanity-check it "
+            "before you hold a supplier to it.",
+        )
     if "moderate" in signals:
         moderate = sorted(f for f, s in changed_signals.items() if s == "moderate")
         return (
             "caution",
             "moderate_signal",
-            f"Treat this as directional only — '{', '.join(moderate)}' is only "
-            "moderately represented in the data. Sanity-check it before you hold "
-            "a supplier to it.",
+            f"Treat this as directional only — '{', '.join(moderate)}' is a "
+            "moderate price driver in this data, so the size of the move is less "
+            "certain than for the main specs. Sanity-check it before you hold a "
+            "supplier to it.",
         )
     return (
         "trust",
@@ -368,7 +432,15 @@ def compute_whatif(
 
     if feature_importances is not None:
         changed_signals = _importance_signals(feature_importances, changed_keys)
-        reliability, reason, say = assess_reliability(result, changed_signals)
+        well_sampled = {
+            f for f, s in changed_signals.items()
+            if s == "weak" and _well_represented(
+                f, changes_summary.get(f, ()), background_X, feature_types.get(f)
+            )
+        }
+        reliability, reason, say = assess_reliability(
+            result, changed_signals, well_sampled=well_sampled
+        )
         result.reliability = reliability
         result.reliability_reason = reason
         result.reliability_say_to_user = say

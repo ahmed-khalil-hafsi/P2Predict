@@ -179,6 +179,18 @@ def _business_price_drivers(explanation: Explanation) -> list[dict]:
     return drivers
 
 
+def _plain(value):
+    """A feature value as a JSON-native Python value.
+
+    The from/to values come straight out of a DataFrame, so they are NumPy
+    scalars; ``json`` cannot encode ``numpy.bool_`` (a what-if on a true/false
+    spec crashed with "Object of type bool is not JSON serializable").
+    ``.item()`` turns any NumPy scalar into its Python equivalent.
+    """
+    item = getattr(value, "item", None)
+    return item() if callable(item) else value
+
+
 def whatif_to_dict(result: WhatIfResult) -> dict:
     """Serialize a WhatIfResult to a JSON-ready dict.
 
@@ -207,7 +219,7 @@ def whatif_to_dict(result: WhatIfResult) -> dict:
     return {
         "summary": summary,
         "changes": {
-            col: {"from": base_val, "to": cf_val}
+            col: {"from": _plain(base_val), "to": _plain(cf_val)}
             for col, (base_val, cf_val) in result.changes.items()
         },
         "base_prediction": float(result.base_prediction),
