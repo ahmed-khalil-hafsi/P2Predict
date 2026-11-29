@@ -240,6 +240,42 @@ claude mcp add p2predict -- ~/P2Predict/venv/bin/p2predict-mcp --models-dir ~/P2
 
 For Cursor and other clients, add the same JSON block through that client's own MCP settings screen.
 
+### Using Codex instead?
+
+Codex (OpenAI's agent: the Codex command line, its IDE extension and the Codex app) registers P2Predict with one command. There's no config file to edit.
+
+**If you followed the steps above**, point Codex at the P2Predict you installed:
+
+**Mac:**
+
+```bash
+codex mcp add p2predict -- ~/P2Predict/venv/bin/p2predict-mcp --models-dir ~/P2Predict/models
+```
+
+**Windows (PowerShell):**
+
+```powershell
+codex mcp add p2predict -- "$HOME\P2Predict\venv\Scripts\p2predict-mcp.exe" --models-dir "$HOME\P2Predict\models"
+```
+
+**Or skip installing Python entirely.** If you have [uv](https://docs.astral.sh/uv/getting-started/installation/) (a small, free tool that fetches Python for you, no admin needed), make a folder for your models and register P2Predict straight from PyPI:
+
+```bash
+mkdir -p ~/P2Predict/models
+```
+
+```bash
+codex mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir ~/P2Predict/models
+```
+
+The first time Codex starts P2Predict, uv downloads Python 3.12 and P2Predict's maths libraries (a minute or two). After that it starts in seconds. On a Mac, the XGBoost helper from [Step 5](#step-5--install-the-xgboost-helper-mac-only) is still needed.
+
+Then check it: run `codex mcp list` and look for `p2predict`, or start Codex and ask *"Do you have P2Predict available? List any models you can see."*
+
+Two things that trip people up:
+- **`error: unexpected argument 'add' found`** means your Codex is too old to have `codex mcp add`. Update Codex, then run the command again.
+- **On an Apple Silicon Mac, a uv installed through an old Intel Python** (`pip install uv` into the Python 3.9 that ships with macOS) asks for Intel-only packages and fails with an `llvmlite` error mentioning Python versions `<3.10`. Install uv with its official installer instead, then run the command again.
+
 ### Check it connected
 
 In Claude Desktop, look for the tools/plug icon near the message box — `p2predict` should be listed. Or just ask:
