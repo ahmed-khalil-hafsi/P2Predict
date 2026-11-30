@@ -3,10 +3,36 @@
   "name": "io.github.ahmed-khalil-hafsi/p2predict",
   "title": "P2Predict",
   "description": "Local MCP server for parametric price benchmarking in procurement and engineering.",
-  "version": "1.1.0",
+  "version": "1.4.0",
   "repository": {
     "url": "https://github.com/ahmed-khalil-hafsi/P2Predict",
     "source": "github"
   },
-  "websiteUrl": "https://github.com/ahmed-khalil-hafsi/P2Predict/blob/main/INSTALL.md"
+  "websiteUrl": "https://p2predict.com",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "p2predict",
+      "version": "1.4.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--models-dir",
+          "description": "Folder where P2Predict keeps trained price models. Created when the first model is trained.",
+          "format": "filepath",
+          "isRequired": true,
+          "default": "~/P2Predict/models"
+        }
+      ]
+    }
+  ]
 }
