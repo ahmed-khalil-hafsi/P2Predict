@@ -260,6 +260,8 @@ codex mcp add p2predict -- "$HOME\P2Predict\venv\Scripts\p2predict-mcp.exe" --mo
 
 **Or skip installing Python entirely.** If you have [uv](https://docs.astral.sh/uv/getting-started/installation/) (a small, free tool that fetches Python for you, no admin needed), make a folder for your models and register P2Predict straight from PyPI:
 
+**Mac:**
+
 ```bash
 mkdir -p ~/P2Predict/models
 ```
@@ -267,6 +269,18 @@ mkdir -p ~/P2Predict/models
 ```bash
 codex mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir ~/P2Predict/models
 ```
+
+**Windows (PowerShell):**
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\P2Predict\models"
+```
+
+```powershell
+codex mcp add p2predict -- uvx --python 3.12 --from "p2predict[mcp]" p2predict-mcp --models-dir "$HOME\P2Predict\models"
+```
+
+(On Windows, write `$HOME`, not `~`: PowerShell passes a `~` through unchanged and P2Predict would create a folder literally named `~`.)
 
 The first time Codex starts P2Predict, uv downloads Python 3.12 and P2Predict's maths libraries (a minute or two). After that it starts in seconds. On a Mac, the XGBoost helper from [Step 5](#step-5--install-the-xgboost-helper-mac-only) is still needed.
 
