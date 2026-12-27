@@ -56,7 +56,7 @@ def test_price_drivers_add_up_exactly_whatever_the_weights(weights):
     from p2predict.blend import _member
 
     blend.members_ = [
-        (name, _member(name, ["Weight"], ["Region", "Supplier"], False)
+        (name, _member(name, ["Weight"], ["Region", "Supplier"], False, len(parts))
          .fit(parts[SPECS], np.log(parts["Price"])), w)
         for name, w in zip(MEMBERS, weights) if w
     ]

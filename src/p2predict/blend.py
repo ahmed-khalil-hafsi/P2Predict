@@ -23,7 +23,7 @@ part ever will be.
 
 A weighted sum of a linear model and trees is still additive, so the price
 drivers in ``explain`` remain exact. No tuning is needed: the settings below
-are fixed. Evidence and limits: ``research/blend_engine.md``.
+are fixed, one set for files up to 3,000 parts and one for larger files. Evidence and limits: ``research/blend_engine.md``.
 """
 
 from __future__ import annotations
@@ -52,15 +52,27 @@ MIN_WEIGHT = 0.01
 MIN_REPEAT_SHARE = 0.05
 
 
-def _member(name, numerical_cols, categorical_cols, winsorize_features):
+# Up to here the trees may split down to two parts. Beyond it that memorises
+# noise and stores every row 300 times over (263 MB at 10,000 parts), so there
+# are fewer, coarser forest trees, and boosting goes deeper instead. Measured in
+# research/blend_engine.md.
+MAX_ROWS_FOR_FINE_TREES = 3_000
+
+
+def _member(name, numerical_cols, categorical_cols, winsorize_features, n_rows):
+    """One untrained model. ``n_rows`` is the size of the whole file, so that the
+    models in the folds are the same as the final ones."""
+    big = n_rows > MAX_ROWS_FOR_FINE_TREES
     estimator = {
         "log_linear": lambda: RidgeCV(np.logspace(-3, 3, 19)),
         "extra_trees": lambda: ExtraTreesRegressor(
-            300, min_samples_leaf=2, max_features=0.7, random_state=0, n_jobs=1
+            150 if big else 300, min_samples_leaf=n_rows // 500 if big else 2,
+            max_features=0.7, random_state=0, n_jobs=1,
         ),
         "xgboost": lambda: XGBRegressor(
-            n_estimators=300, max_depth=4, learning_rate=0.05, subsample=0.8,
-            colsample_bytree=0.8, random_state=0, n_jobs=1, verbosity=0,
+            n_estimators=400 if big else 300, max_depth=6 if big else 4,
+            learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
+            random_state=0, n_jobs=1, verbosity=0,
         ),
     }[name]()
     return Pipeline([
@@ -154,7 +166,7 @@ class BlendRegressor(RegressorMixin, BaseEstimator):
         def fit_one(name, rows=None, held_out=None):
             pipeline = _member(
                 name, self.numerical_cols, self.categorical_cols,
-                self.winsorize_features,
+                self.winsorize_features, len(X),
             )
             if rows is None:
                 return pipeline.fit(X, y)
