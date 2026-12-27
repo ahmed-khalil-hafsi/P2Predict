@@ -40,6 +40,8 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 - **A quote written as "1.5k", "12 cents" or "12.4 per thousand" is refused** rather than read as 1.50, 12.00 and 12.40. A currency symbol or code is still fine.
 - **A half-empty spec column no longer drops rows from the screening of your own price list.**
 - **A price or volume column that isn't numbers names the column**, instead of reporting that none of the parts could be judged, or silently losing the ranking by money.
+- **Very small files no longer crash training.** With 10 parts, and up to 37 with a time column and the thorough budget, the original search could compare its candidates on a single part, where the score is undefined. It now compares them on every part. Below that it says there are too few parts, how many it found, and how many to bring.
+- **A file that isn't a P2Predict model, or is damaged, is named in a clear error** in the CLI (`unreadable_model`), Python (`ValueError`) and the MCP tools, instead of a traceback.
 - **An infinite spec value is refused by name** instead of surfacing scikit-learn's own complaint.
 
 ### Improved for small and local models

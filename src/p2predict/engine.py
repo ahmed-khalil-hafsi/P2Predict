@@ -22,6 +22,7 @@ from p2predict.prepare_data import Get_Column_Types, normalise_types, prepare_da
 from p2predict.trained_model_io import Serialize_Trained_Model
 from p2predict.training import (
     ALGORITHMS,
+    TooFewParts,
     auto_train,
     extract_feature_importances,
     resolve_log_target,
@@ -190,10 +191,16 @@ def fit_price_model(
                             log_target_mode, winsorize_features)
         X_seen = data[features]
     else:
-        result, X_seen = _fit_classic(
-            data, features, target, chosen, tune, budget, log_target_mode,
-            time_column, winsorize_features,
-        )
+        try:
+            if len(data) < 2:
+                raise TooFewParts()
+            result, X_seen = _fit_classic(
+                data, features, target, chosen, tune, budget, log_target_mode,
+                time_column, winsorize_features,
+            )
+        except TooFewParts:
+            # Counted here: the search only sees the four fifths it trains on.
+            raise TooFewParts(len(data)) from None
     y_seen = data.loc[X_seen.index, target].astype(float)
     trained = TrainedModel(
         target=target, features=list(features), n_trained=len(X_seen),

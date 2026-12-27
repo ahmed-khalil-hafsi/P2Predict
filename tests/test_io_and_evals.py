@@ -1,3 +1,4 @@
+import joblib
 import numpy as np
 import pandas as pd
 
@@ -53,7 +54,7 @@ def test_save_model_creates_missing_parent_directory(tmp_path):
     assert not path.parent.exists()
     SaveModel({"a": 1}, str(path))
     assert path.exists()
-    assert LoadModel(str(path)) == {"a": 1}
+    assert joblib.load(path) == {"a": 1}
 
 
 def test_evaluate_model_returns_four_values(synthetic_parts):

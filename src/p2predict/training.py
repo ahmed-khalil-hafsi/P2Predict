@@ -175,9 +175,23 @@ def _threads_per_fit(n_folds, n_cores):
     return max(1, -(-n_cores // (2 * n_folds)))
 
 
+class TooFewParts(ValueError):
+    """The file is too small to train on. Says so in the user's terms."""
+
+    def __init__(self, n_parts=None):
+        count = "" if n_parts is None else f": {n_parts} with a price"
+        super().__init__(
+            f"Too few parts to train on{count}. Use at least 20; below about 30, "
+            "treat any estimate as rough."
+        )
+
+
 def _tune(pipeline, X_train, y_train, algorithm, budget, log_target, time_aware=False):
     bp = _budget_params(budget, time_aware=time_aware)
     params = _prefix_params(_search_space(algorithm, budget), log_target)
+    folds = bp["cv"] if isinstance(bp["cv"], int) else bp["cv"].get_n_splits()
+    if len(X_train) < 2 * folds:   # what the search needs for its first round
+        raise TooFewParts()
     # The search runs its fits in parallel already. Letting every forest or
     # booster also start a thread per core made the cores fight each other, so
     # on small files each fit gets just enough threads to fill the machine.
@@ -185,28 +199,33 @@ def _tune(pipeline, X_train, y_train, algorithm, budget, log_target, time_aware=
     threads = "regressor__model__n_jobs" if log_target else "model__n_jobs"
     has_threads = threads in pipeline.get_params()
     if has_threads and len(X_train) <= MAX_ROWS_TO_LIMIT_THREADS:
-        n_folds = bp["cv"] if isinstance(bp["cv"], int) else bp["cv"].get_n_splits()
         pipeline = clone(pipeline).set_params(
-            **{threads: _threads_per_fit(n_folds, joblib.cpu_count())}
+            **{threads: _threads_per_fit(folds, joblib.cpu_count())}
         )
-    search = HalvingRandomSearchCV(
-        pipeline,
-        param_distributions=params,
-        n_candidates=bp["n_candidates"],
-        cv=bp["cv"],
-        # 'exhaust' makes the final (winner-deciding) rung use the full
-        # training set. The default 'smallest' schedules resources from a
-        # tiny floor (10 -> 30 -> 90 samples for cv=5 regression) regardless
-        # of dataset size, so on a 15k-row dataset the algorithm/HP winner was
-        # being chosen on 90 rows — scores were meaningless and the winning
-        # algorithm flipped between identical runs.
-        min_resources="exhaust",
-        scoring=_scoring_for(log_target),
-        random_state=0,
-        n_jobs=-1,
-        refit=False,
-    )
-    search.fit(X_train, y_train)
+    def search_from(min_resources):
+        return HalvingRandomSearchCV(
+            pipeline,
+            param_distributions=params,
+            n_candidates=bp["n_candidates"],
+            cv=bp["cv"],
+            min_resources=min_resources,
+            scoring=_scoring_for(log_target),
+            random_state=0,
+            n_jobs=-1,
+            refit=False,
+        ).fit(X_train, y_train)
+
+    # 'exhaust' makes the final (winner-deciding) rung use the full
+    # training set. The default 'smallest' schedules resources from a
+    # tiny floor (10 -> 30 -> 90 samples for cv=5 regression) regardless
+    # of dataset size, so on a 15k-row dataset the algorithm/HP winner was
+    # being chosen on 90 rows — scores were meaningless and the winning
+    # algorithm flipped between identical runs.
+    search = search_from("exhaust")
+    if not np.isfinite(search.best_score_):
+        # On a few dozen parts a rung can test on a single part, where the score
+        # is undefined and the choice arbitrary. Compare them all on every part.
+        search = search_from(len(X_train))
     best = clone(pipeline).set_params(**search.best_params_)
     if has_threads:
         best.set_params(**{threads: -1})
@@ -237,6 +256,8 @@ def auto_train(
             best_score = score
             best_model = model
             best_algorithm = algorithm
+    if best_model is None:
+        raise TooFewParts()
     return best_model, best_algorithm, scores, log_target
 
 
