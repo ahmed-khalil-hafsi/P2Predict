@@ -4,9 +4,10 @@
 # fail at import time — a missing runtime, a wheel/ABI mismatch, a source build
 # that fell over).
 #
-# The main CI (p2predict_train.yml) tests an *editable local* install on Linux
-# only. This workflow covers the real "pip install p2predict" path across
-# Linux, macOS and Windows — which is where "some customers can't install" lives.
+# The main CI (p2predict_train.yml) tests the code in the repository. This workflow
+# covers the real "pip install p2predict" path across Linux, macOS and Windows —
+# which is where "some customers can't install" lives. It does not run on pull
+# requests: it installs the published version, so it can't say anything about them.
 
 name: Install smoke test
 
@@ -14,8 +15,6 @@ on:
   workflow_dispatch: {}        # run on demand from the Actions tab
   release:
     types: [published]         # every release, before customers hit it
-  pull_request:
-    branches: [main]
   schedule:
     - cron: "0 6 * * 1"        # weekly — catches upstream wheel breakage (e.g. a
                                # new Python that shap has no wheel for yet)
