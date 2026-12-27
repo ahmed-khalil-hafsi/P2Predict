@@ -1,0 +1,44 @@
+# The full test suite on a Mac. Not on every pull request: GitHub often has no Mac
+# free and then cancels the job, which makes healthy code look broken.
+#
+# Run it by hand before a release: Actions tab > Mac tests > Run workflow. It also
+# runs by itself when pyproject.toml changes, which every release does, and so does
+# every change to the dependencies: the likeliest cause of a Mac-only failure.
+
+name: Mac tests
+
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "23 4 * * 1"       # weekly
+  pull_request:
+    branches: [main]
+    paths: [pyproject.toml]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: tests · macos-latest · py3.14
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python 3.14
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.14"
+    - name: Install libomp (needed by XGBoost on a Mac, see INSTALL.md Step 5)
+      run: brew install libomp
+    - name: Install P2Predict (and dev extras)
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[dev,mcp]" pytest-asyncio
+    - name: Run pytest
+      run: pytest tests/ -q --tb=short
+    - name: Verify console scripts are wired
+      run: |
+        p2predict --help
+        p2predict-train --help
+        p2predict-mcp --help
