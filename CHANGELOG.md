@@ -39,6 +39,8 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 - **`--quote` and `--volume` refuse `nan` and `inf`**, `--screen` with `-p` or `--explain` is refused instead of ignored, `-o` into a missing folder is reported, and every input error reaches `--json` as a JSON document instead of a traceback.
 - **A quote written as "1.5k", "12 cents" or "12.4 per thousand" is refused** rather than read as 1.50, 12.00 and 12.40. A currency symbol or code is still fine.
 - **A half-empty spec column no longer drops rows from the screening of your own price list.**
+- **A price or volume column that isn't numbers names the column**, instead of reporting that none of the parts could be judged, or silently losing the ranking by money.
+- **An infinite spec value is refused by name** instead of surfacing scikit-learn's own complaint.
 
 ### Improved for small and local models
 - The server instructions are a short table of which tool answers which question. `model_id` can be left out when there is one model, spec names match regardless of case and spacing, a missing spec comes back as a question for the user, and errors say what to do next.

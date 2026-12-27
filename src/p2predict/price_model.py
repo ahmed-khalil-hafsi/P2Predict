@@ -35,6 +35,28 @@ from p2predict.trained_model_io import LoadModel, SaveModel
 _SAME_NAME = re.compile(r"[\W_]+", re.UNICODE)
 
 
+def _prices(column: pd.Series, name: str, what: str = "prices") -> np.ndarray:
+    """A numeric column, or a message naming the column that isn't one.
+
+    A price column written as "$12.40" or a volume written as "1,000" reads as
+    all-NaN. Silently, every row then has no price to compare or no weight to
+    rank by, and the summary blames the parts instead of the column.
+    """
+    numbers = pd.to_numeric(column, errors="coerce").to_numpy(dtype=float)
+    usable = np.isfinite(numbers) & (numbers > 0)
+    if len(numbers) and usable.mean() < 0.5:
+        example = next(
+            (str(v) for v, ok in zip(column, usable) if not ok and pd.notna(v)), "blank"
+        )
+        raise ValueError(
+            f"Column '{name}' doesn't read as {what}: {usable.sum()} of "
+            f"{len(numbers)} values are usable (for example '{example}'). Remove "
+            "currency symbols and thousands separators, or name another column."
+        )
+    numbers[~usable] = np.nan if what == "prices" else 0.0
+    return numbers
+
+
 def _same_value(a, b) -> bool:
     """Whether two spec values are the same part's, 5 and 5.0 included."""
     if pd.isna(a) and pd.isna(b):
@@ -153,9 +175,22 @@ class PriceModel:
             raise ValueError(
                 "Still needed: " + "; ".join(map(self.describe_spec, missing)) + "."
             )
-        return coerce_features(
+        table = coerce_features(
             parts[self.features].copy(), self.feature_types, self.categories, strict=strict
         )
+        # A missing number is fine — the pipeline imputes it — but an infinite
+        # one is not a measurement, and sklearn's own refusal names no spec.
+        endless = [
+            f for f, kind in self.feature_types.items()
+            if kind == "Numerical" and np.isinf(
+                pd.to_numeric(table[f], errors="coerce").to_numpy(dtype=float)
+            ).any()
+        ]
+        if endless:
+            raise ValueError(
+                f"{', '.join(endless)} must be a measurement, not infinity."
+            )
+        return table
 
     # -- numbers ------------------------------------------------------------
 
@@ -374,9 +409,9 @@ class PriceModel:
                 raise ValueError(f"No column '{column}'. Columns: {list(parts.columns)}")
         parts = parts.reset_index(drop=True)
         X = self.table(parts, strict=False)
-        paid = pd.to_numeric(parts[price_column], errors="coerce").to_numpy(dtype=float)
+        paid = _prices(parts[price_column], price_column)
         volume = (
-            pd.to_numeric(parts[volume_column], errors="coerce").to_numpy(dtype=float)
+            _prices(parts[volume_column], volume_column, "pieces a year")
             if volume_column else np.ones(len(parts))
         )
         actual, checked = J.checked_prices(self.data)

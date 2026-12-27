@@ -243,3 +243,23 @@ def test_specs_named_in_another_alphabet_match_only_themselves(blend_parts):
     part, ignored = model.match_names({"重量": 5, "备注": "铜"})
     assert part == {"重量": 5}
     assert ignored == ["备注"]
+
+
+def test_a_price_column_that_is_not_numbers_names_the_column(blend_parts, blend_model):
+    """A price column written as "$12.40" used to read as no prices at all, and
+    the summary then blamed the parts: "check that the file is about the same
+    kind of parts"."""
+    priced_as_text = blend_parts.assign(
+        Quote=[f"${p:.2f}" for p in blend_parts["Price"]]
+    )
+    with pytest.raises(ValueError, match="Quote"):
+        blend_model.find_overpriced(priced_as_text, "Quote")
+    with pytest.raises(ValueError, match="pieces a year"):
+        blend_model.find_overpriced(
+            blend_parts.assign(Vol="1,000"), "Price", volume_column="Vol"
+        )
+
+
+def test_an_endless_number_is_not_a_spec(blend_model):
+    with pytest.raises(ValueError, match="not infinity"):
+        blend_model.estimate({**PART, "Weight": float("inf")})
