@@ -148,9 +148,11 @@ async def test_explain_names_the_drivers_in_plain_words():
 
 async def test_training_through_the_tool_uses_the_blend_and_says_how_good_it_is(tmp_path):
     csv = tmp_path / "history.csv"
-    make_priced_parts(80).to_csv(csv, index=False)
+    parts = make_priced_parts(80)
+    parts.to_csv(csv, index=False)
+    n_different = len(parts.drop(columns="Price").drop_duplicates())
     r = await call("train", csv_path=str(csv), target="Price")
-    assert r["algorithm"] == "blend" and r["say_to_user"] and r["calibration_size"] == 80
+    assert r["algorithm"] == "blend" and r["say_to_user"] and r["calibration_size"] == n_different
     listed = (await call("list_models"))["models"]
     assert all("never checked" not in m["say_to_user"] for m in listed)
 
@@ -201,3 +203,51 @@ async def test_a_damaged_model_file_says_what_to_do(tmp_path):
     r = await call("predict", model_id="broken", features=PART)
     assert r["error"]["code"] == "unreadable_model" and "broken.model" in r["error"]["message"]
     assert "list_models" in r["error"]["what_to_do"]
+
+
+# --- questions that once got a confident wrong answer ------------------------
+
+
+async def test_specs_sent_as_text_are_read_and_nonsense_gets_an_example():
+    r = await call("predict", features=json.dumps(PART))
+    assert r["judgment"]["decision"] in ("benchmark", "negotiate")
+    r = await call("predict", features="a small bracket")
+    assert "Weight" in r["error"]["what_to_do"]
+    r = await call("predict", features={**PART, "weight": 90})      # Weight twice
+    assert r["error"]["code"] == "bad_value"
+
+
+async def test_a_quote_in_a_currency_says_nothing_was_converted():
+    r = await call("check_quote", features=PART, quote="15 EUR", annual_volume="1,000")
+    assert r["quote_currency"] == "EUR" and "converted" in r["quote_currency_note"]
+
+
+async def test_two_price_columns_are_a_question_for_the_user(tmp_path, blend_parts):
+    rfq = tmp_path / "rfq.csv"
+    blend_parts.head(20).assign(Quote=1.0).to_csv(rfq, index=False)
+    r = await call("find_overpriced", csv_path=str(rfq))
+    assert r["error"]["code"] == "which_price" and r["error"]["ask_the_user"]
+    r = await call("find_overpriced", csv_path=str(rfq), price_column="Price")
+    assert r["price_column_used"] == "Price"
+
+
+async def test_no_range_is_given_when_a_spec_that_matters_is_missing():
+    r = await call("predict_interval", features={**PART, "Weight": None})
+    assert r["interval"]["low"] is None and r["interval"]["reliability"] == "quote"
+
+
+async def test_zero_prices_are_a_question_before_training(tmp_path):
+    csv = tmp_path / "h.csv"
+    parts = make_priced_parts(60)
+    parts.loc[5, "Price"] = 0
+    parts.to_csv(csv, index=False)
+    plan = await call("propose_training_plan", csv_path=str(csv), target="Price")
+    assert any("zero or less" in q for q in plan["questions_for_the_user"])
+
+
+async def test_priced_copies_keep_the_users_cells_and_columns(tmp_path):
+    rfq, out = tmp_path / "rfq.csv", tmp_path / "out.csv"
+    rfq.write_text("PN,Weight,Region,Supplier,decision\n007,10,EU,A,keep\n")
+    r = await call("predict_from_csv", csv_path=str(rfq), output_path=str(out))
+    assert "decision_2" in r["columns_added"]
+    assert out.read_text().splitlines()[1].startswith("007,10,EU,A,keep,")

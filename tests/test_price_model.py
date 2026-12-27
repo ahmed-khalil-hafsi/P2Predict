@@ -256,7 +256,7 @@ def test_a_price_column_that_is_not_numbers_names_the_column(blend_parts, blend_
         blend_model.find_overpriced(priced_as_text, "Quote")
     with pytest.raises(ValueError, match="pieces a year"):
         blend_model.find_overpriced(
-            blend_parts.assign(Vol="1,000"), "Price", volume_column="Vol"
+            blend_parts.assign(Vol="about 1000"), "Price", volume_column="Vol"
         )
 
 

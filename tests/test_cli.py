@@ -141,7 +141,7 @@ def test_predict_inline_round_trip(tmp_path, monkeypatch, csv_path_clean):
     assert "Prediction" in predict_result.output
 
 
-def test_predict_batch_writes_predictions_back_to_csv(
+def test_predict_batch_writes_predictions_to_a_new_csv(
     tmp_path, monkeypatch, csv_path_clean, synthetic_parts
 ):
     monkeypatch.chdir(tmp_path)
@@ -162,9 +162,9 @@ def test_predict_batch_writes_predictions_back_to_csv(
     )
     assert predict_result.exit_code == 0, predict_result.output
 
-    written = pd.read_csv(batch_path)
-    assert "Price" in written.columns
-    assert written["Price"].notna().all()
+    assert "Price_predicted" not in pd.read_csv(batch_path)
+    written = pd.read_csv(tmp_path / "batch_priced.csv")
+    assert written["Price_predicted"].notna().all()
 
 
 def _csv_with_ten_features(tmp_path):
@@ -680,7 +680,7 @@ def test_batch_prediction_keeps_a_european_file_european(
     csv.write_text("Weight;Region;Supplier;Size\n12,5;EU;A;Small\n")
     result = CliRunner().invoke(predict_cli, ["-m", str(model), "-i", str(csv)])
     assert result.exit_code == 0, result.output
-    header, row = csv.read_text().splitlines()[:2]
+    header, row = (tmp_path / "parts_priced.csv").read_text().splitlines()[:2]
     assert header.startswith("Weight;Region;Supplier;Size;")
     assert row.startswith("12,5;EU;A;Small;")
 
@@ -696,7 +696,8 @@ def test_batch_prediction_never_replaces_the_price_paid(
     parts.to_csv(batch, index=False)
     result = CliRunner().invoke(predict_cli, ["-m", str(model), "-i", str(batch)])
     assert result.exit_code == 0, result.output
-    after = pd.read_csv(batch)
+    assert list(pd.read_csv(batch)) == list(parts)
+    after = pd.read_csv(tmp_path / "paid_priced.csv")
     assert after["Price"].tolist() == parts["Price"].tolist()
     assert after["Price_predicted"].notna().all()
 

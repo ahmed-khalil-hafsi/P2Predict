@@ -12,7 +12,11 @@ from sklearn.pipeline import Pipeline
 from xgboost import XGBRegressor
 
 from p2predict.blend import BlendRegressor
-from p2predict.preprocessing import build_preprocessor, model_family_for
+from p2predict.preprocessing import (
+    build_preprocessor,
+    model_family_for,
+    source_columns,
+)
 
 ALGORITHMS = ("ridge", "random_forest", "xgboost")
 LOG_TARGET_SKEW_THRESHOLD = 1.0
@@ -221,10 +225,15 @@ def _tune(pipeline, X_train, y_train, algorithm, budget, log_target, time_aware=
     # of dataset size, so on a 15k-row dataset the algorithm/HP winner was
     # being chosen on 90 rows — scores were meaningless and the winning
     # algorithm flipped between identical runs.
-    search = search_from("exhaust")
+    # A rung takes the same share of every fold, so on a few dozen parts it can
+    # test on a single one, where the score is undefined and the choice arbitrary.
+    # Then the first rung starts bigger, up to comparing them all on every part.
+    n = len(X_train)
+    smallest_fold = n // (folds + 1) if time_aware else n // folds
+    first_rung = n // 3 ** int(np.log(bp["n_candidates"]) / np.log(3))
+    needed = -(-2 * n // max(1, smallest_fold)) + 1
+    search = search_from("exhaust" if first_rung >= needed else min(needed, n))
     if not np.isfinite(search.best_score_):
-        # On a few dozen parts a rung can test on a single part, where the score
-        # is undefined and the choice arbitrary. Compare them all on every part.
         search = search_from(len(X_train))
     best = clone(pipeline).set_params(**search.best_params_)
     if has_threads:
@@ -308,23 +317,8 @@ def extract_feature_importances(model, X_train):
     else:
         return []
 
-    try:
-        raw_names = preprocessor.get_feature_names_out()
-    except Exception:
-        raw_names = [f"f{i}" for i in range(len(importances))]
-
-    source_cols = list(X_train.columns)
     groups = {}  # source column -> indices of its transformed columns
-    for i, name in enumerate(raw_names):
-        rest = name.split("__", 1)[1] if "__" in name else name
-        # Match the longest column-name prefix so e.g. "weight_g" doesn't get
-        # grouped with "weight".
-        match = None
-        for col in source_cols:
-            if rest == col or rest.startswith(f"{col}_"):
-                if match is None or len(col) > len(match):
-                    match = col
-        source = match if match is not None else rest
+    for i, source in enumerate(source_columns(preprocessor)):
         groups.setdefault(source, []).append(i)
 
     by_source = None

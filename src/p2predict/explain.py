@@ -74,6 +74,7 @@ import pandas as pd
 from sklearn.compose import TransformedTargetRegressor
 
 from p2predict.blend import BlendRegressor
+from p2predict.preprocessing import source_columns
 
 # Local-accuracy sanity-check tolerance. Floating-point + SHAP internals can
 # leave a tiny residual; anything bigger is a sign something is wrong with
@@ -155,33 +156,16 @@ def _detect_family(estimator) -> str:
 def _source_column_groups(
     preprocessor, source_cols: list[str], n_values: int
 ) -> dict[str, list[int]]:
-    """Map each source column to the transformed-feature indices it produced.
-
-    Uses the longest-source-column-prefix match (the same logic used by
-    extract_feature_importances), so source columns whose names share a
-    prefix — e.g. 'weight' and 'weight_extra' — are kept separate rather
-    than collapsed. Computed once per explain call so the per-row rollup
-    is a plain column-sum.
-    """
-    raw_names = list(preprocessor.get_feature_names_out())
-    if len(raw_names) != n_values:
+    """Map each source column to the transformed-feature indices it produced."""
+    sources = source_columns(preprocessor)
+    if len(sources) != n_values:
         raise ValueError(
             f"Transformed-feature/SHAP-value length mismatch: "
-            f"{len(raw_names)} names vs {n_values} values."
+            f"{len(sources)} columns vs {n_values} values."
         )
-
     groups: dict[str, list[int]] = {col: [] for col in source_cols}
-    for i, raw_name in enumerate(raw_names):
-        rest = raw_name.split("__", 1)[1] if "__" in raw_name else raw_name
-        match = None
-        for col in source_cols:
-            if rest == col or rest.startswith(f"{col}_"):
-                if match is None or len(col) > len(match):
-                    match = col
-        if match is None:
-            match = rest
-            groups.setdefault(match, [])
-        groups[match].append(i)
+    for i, source in enumerate(sources):
+        groups[source].append(i)
     return groups
 
 

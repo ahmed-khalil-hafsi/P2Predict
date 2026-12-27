@@ -18,7 +18,13 @@ from p2predict.blend import BlendRegressor
 from p2predict.feature_selection import DEFAULT_MAX_FEATURES
 from p2predict.domain import numeric_domain_from_frame
 from p2predict.intervals import calibration_from_estimates
-from p2predict.prepare_data import Get_Column_Types, normalise_types, prepare_data
+from p2predict.prepare_data import (
+    Get_Column_Types,
+    normalise_types,
+    prepare_data,
+    read_dates,
+    rows_with_a_price,
+)
 from p2predict.trained_model_io import Serialize_Trained_Model
 from p2predict.training import (
     ALGORITHMS,
@@ -74,7 +80,7 @@ class TrainedModel:
     # file handed back for screening can be recognised as that same history.
     trained_purchases: list = field(default_factory=list)
     source_csv: str | None = None
-    # How many parts carried each supplier, material and so on.
+    # How many different parts carried each supplier, material and so on.
     category_counts: dict = field(default_factory=dict)
 
     def metadata(self) -> dict:
@@ -131,6 +137,20 @@ def spec_keys(X: pd.DataFrame) -> list[str]:
     ]
 
 
+def one_row_per_part(X: pd.DataFrame) -> np.ndarray:
+    """Row positions, one for each distinct set of specs.
+
+    Thirty purchases of one part are one check on how well a new part is priced,
+    not thirty. Counted as thirty, six parts looked like a well-tested model and
+    the likely ranges held for a third of new parts instead of nine in ten. The
+    row is picked at random rather than averaged, so the normal difference
+    between two purchases of a part still counts.
+    """
+    order = np.random.RandomState(0).permutation(len(X))
+    kept = ~X.iloc[order].duplicated().to_numpy()
+    return np.sort(order[kept])
+
+
 def choose_engine(y, *, engine="auto", time_aware=False, log_target_mode="auto") -> str:
     """Resolve "auto" to "blend" or "search"."""
     if engine not in ENGINES:
@@ -178,7 +198,10 @@ def fit_price_model(
             f"'{target}' is the price being predicted, so it can't also be a spec. "
             "A model trained on its own answer looks perfect and knows nothing."
         )
-    data = data[data[target].notna()]
+    data, _ = rows_with_a_price(data, target, log_target_mode)
+    data = data.reset_index(drop=True)      # row labels may repeat after a concat
+    if time_column is not None:
+        data = data.assign(**{time_column: read_dates(data[time_column], time_column)})
     data = data.assign(**{
         c: v for c, v in normalise_types(data[features]).items()
     })
@@ -202,6 +225,8 @@ def fit_price_model(
             # Counted here: the search only sees the four fifths it trains on.
             raise TooFewParts(len(data)) from None
     y_seen = data.loc[X_seen.index, target].astype(float)
+    # Buying one part eight times is still knowing one part.
+    distinct = X_seen.drop_duplicates()
     trained = TrainedModel(
         target=target, features=list(features), n_trained=len(X_seen),
         trained_purchases=purchase_keys(X_seen, y_seen),
@@ -210,7 +235,7 @@ def fit_price_model(
         domain=numeric_domain_from_frame(X_seen),
         source_csv=source_csv,
         category_counts={
-            col: X_seen[col].dropna().astype(str).value_counts().to_dict()
+            col: distinct[col].dropna().astype(str).value_counts().to_dict()
             for col in Get_Column_Types(X_seen)[1]
         },
         **result,
@@ -247,6 +272,8 @@ def _fit_blend(X, y, budget, log_target_mode, winsorize_features) -> dict:
         twin = X.duplicated(keep=False).to_numpy()
         off = np.abs(np.exp(blend.left_out_repeat_[twin]) / y.to_numpy()[twin] - 1)
         repeat_error = float(100 * np.median(off))
+    # With one part in the whole file there is nothing else to count.
+    each = one_row_per_part(X) if blend.specs_split_ else np.arange(len(X))
     # Measured and recorded; the saved model doesn't need them.
     del blend.left_out_, blend.left_out_repeat_
 
@@ -255,9 +282,9 @@ def _fit_blend(X, y, budget, log_target_mode, winsorize_features) -> dict:
         log_target_decision=(
             "manual:on" if log_target_mode == "on" else "auto:positive_price"
         ),
-        checked_actual=y.to_numpy(), checked_estimate=estimate,
+        checked_actual=y.to_numpy()[each], checked_estimate=estimate[each],
         check_method="cross_checked" if blend.specs_split_ else "repeats_only",
-        calibration=calibration_from_estimates(y, estimate, True),
+        calibration=calibration_from_estimates(y.to_numpy()[each], estimate[each], True),
         scores={name: weight for name, _, weight in blend.members_},
         repeat_error_pct=repeat_error, repeat_share=repeat_share(X),
         unseen_estimates=dict(zip(spec_keys(X), map(float, estimate))),
@@ -326,6 +353,7 @@ def _fit_classic(data, features, target, algorithm, tune, budget, log_target_mod
             tune=budget == "thorough" if tune is None else tune, **options,
         )
     estimate = np.asarray(model.predict(X_test), dtype=float)
+    each = one_row_per_part(X_test)
     # The held-out rows are already unseen; the trained rows need cross-fitting.
     unseen = dict(zip(spec_keys(X_test), map(float, estimate)))
     # Not with a time column: its folds are random, which would price a part
@@ -337,9 +365,12 @@ def _fit_classic(data, features, target, algorithm, tune, budget, log_target_mod
     return dict(
         model=model, algorithm=algorithm, log_target=bool(log_target),
         log_target_decision=decision,
-        checked_actual=y_test.to_numpy(dtype=float), checked_estimate=estimate,
+        checked_actual=y_test.to_numpy(dtype=float)[each],
+        checked_estimate=estimate[each],
         check_method="held_out",
-        calibration=calibration_from_estimates(y_test, estimate, bool(log_target)),
+        calibration=calibration_from_estimates(
+            y_test.to_numpy(dtype=float)[each], estimate[each], bool(log_target)
+        ),
         scores={k: float(v) for k, v in scores.items()},
         unseen_estimates=unseen,
     ), X_train

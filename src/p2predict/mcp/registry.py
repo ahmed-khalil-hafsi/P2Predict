@@ -6,23 +6,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from p2predict.model_utils import extract_feature_info, inner_pipeline
-from p2predict.trained_model_io import LoadModel
+from p2predict.domain import plain
+from p2predict.trained_model_io import LoadModel, safe_filename_part  # noqa: F401
 
 
 # Fitted models held in memory; each can be tens of megabytes.
 MAX_LOADED_MODELS = 5
+# Known values listed per spec in a reply.
+MAX_CATEGORIES_SHOWN = 50
 
 _PATH_UNSAFE = re.compile(r"[\\/\x00]+")
-
-
-def safe_filename_part(text: str) -> str:
-    """Make ``text`` safe to embed in a file name (no separators, no NUL).
-
-    Used for values that come from user data, e.g. a CSV column name that ends
-    up in a saved model's file name. Spaces and other ordinary characters are
-    left alone so existing model IDs stay stable.
-    """
-    return _PATH_UNSAFE.sub("_", text)
 
 
 @dataclass
@@ -46,8 +39,8 @@ class ModelInfo:
 
     def _say_to_user(self) -> str:
         """One plain sentence to quote at discovery, with no statistics in it."""
-        specs = ", ".join(self.features) if self.features else "its specs"
-        return f"Estimates '{self.target}' from {specs}. " + (
+        specs = ", ".join(map(plain, self.features)) if self.features else "its specs"
+        return f"Estimates '{plain(self.target)}' from {specs}. " + (
             self.trust or "It was never checked, so treat its numbers as indicative."
         )
 
@@ -66,10 +59,17 @@ class ModelInfo:
             "target": self.target,
             "features": self.features,
             "feature_types": self.feature_types,
-            "categories": self.categories,
+            "categories": {k: v[:MAX_CATEGORIES_SHOWN] for k, v in self.categories.items()},
             "training_date": self.training_date,
             "can_show_price_ranges": self.has_calibration,
         }
+        more = {
+            k: len(v) - MAX_CATEGORIES_SHOWN for k, v in self.categories.items()
+            if len(v) > MAX_CATEGORIES_SHOWN
+        }
+        if more:
+            # A thousand supplier names would fill a small agent's memory.
+            d["categories_not_shown"] = more
         if include_internal:
             d.update({
                 "path": self.path,

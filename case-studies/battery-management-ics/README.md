@@ -148,18 +148,18 @@ mkdir -p ~/.digikey && chmod 700 ~/.digikey
 echo '{"client_id": "YOUR_ID", "client_secret": "YOUR_SECRET"}' > ~/.digikey/credentials
 chmod 600 ~/.digikey/credentials
 
-cd case-studies/battery-management-ics
+# Run everything from the repository root
 
 # 2. Fetch the catalog data (~150 parts)
-python fetch_data.py --limit 150
+python case-studies/battery-management-ics/fetch_data.py --limit 150
 
 # 3. Clean and prepare data
-python prepare_data.py
+python case-studies/battery-management-ics/prepare_data.py
 
 # 4. Train the model (Note we use 'warn' for outliers to preserve row count)
 p2predict-train \
   --engine search \
-  -i data/bmics_clean.csv \
+  -i case-studies/battery-management-ics/data/bmics_clean.csv \
   -t unit_price_at_1_usd \
   -tf "manufacturer,Battery Chemistry,Interface,max_cells_supported,op_temp_min_C,op_temp_max_C,package_pins,is_multi_cell" \
   --outliers warn \
@@ -167,10 +167,10 @@ p2predict-train \
   --budget thorough
 
 # 5. Generate insights, charts, and the PDF report
-python predict_examples.py
-python extract_insights.py
-python generate_charts.py
-python generate_quality_report.py
+python case-studies/battery-management-ics/predict_examples.py
+python case-studies/battery-management-ics/extract_insights.py
+python case-studies/battery-management-ics/generate_charts.py
+python case-studies/battery-management-ics/generate_quality_report.py
 ```
 
 ### Quick Path (No API Account Needed)
@@ -178,10 +178,10 @@ python generate_quality_report.py
 If you just want to test the workflow without an API account, we included a scrubbed 30-row sample dataset. The metrics will be rough, but the pipeline will run end-to-end.
 
 ```bash
-cd case-studies/battery-management-ics
+# Run everything from the repository root
 p2predict-train \
   --engine search \
-  -i data-sample/bmics_sample.csv \
+  -i case-studies/battery-management-ics/data-sample/bmics_sample.csv \
   -t unit_price_at_1_usd \
   -tf "manufacturer,Battery Chemistry,Interface,max_cells_supported,op_temp_min_C,op_temp_max_C,package_pins,is_multi_cell" \
   --outliers warn \

@@ -94,6 +94,21 @@ with `--engine search` carry these estimates too, from a 5-fold refit, up to
 summary says it cannot tell. Treat the result as a call list, not a full audit: a
 file checked against a model trained on it still hides many overpriced parts.
 
+**What is refused or left out.** A part with a missing spec that matters gets no
+likely range and no verdict on a quote: the range was measured on complete parts.
+Rows priced at zero or less are left out of training and listed, because that
+usually means the price isn't known (`--log-target off` keeps them, for targets
+such as a margin). Dates like `03/04/2024` are read only if another row shows
+which part is the day. Repeat purchases of one part count once when a model
+checks itself and when it counts how well it knows a supplier. With *n* checked
+parts a range can promise at most *n*/(*n*+1), so a 99% range on 20 parts is
+reported as what it is, 95%.
+
+**Known optimism.** Automatic spec selection looks at every price before the
+model checks itself. On files with few parts and many columns the reported error
+can look better than it is (up to about a sixth in our tests). Naming the specs
+yourself avoids it.
+
 **Careless callers.** `model_id` can be left out when there is one model. Spec names match regardless of case, spaces and underscores. A missing spec comes back as a question to ask the user, a wrong model name as the list of real ones, and an ambiguous price such as `1,234` is refused. Tools never overwrite a file.
 
 ---
@@ -160,7 +175,7 @@ p2predict -m MODEL_PATH [-p PREDICT_USING] [-i PREDICT_FILE]
 |---|---|
 | `-m, --model` | Path to `.model` file |
 | `-p, --predict_using` | Inline features: `"Weight:15,Region:EU"` |
-| `-i, --predict_file` | CSV of parts to batch-predict |
+| `-i, --predict_file` | CSV of parts to price. The result is saved next to it as `<name>_priced.csv`; the input file is never changed |
 | `--explain` | Per-feature SHAP attribution |
 | `--interval N` | Likely range at N% coverage |
 | `--whatif "F:V,..."` | Counterfactual comparison |
@@ -168,7 +183,7 @@ p2predict -m MODEL_PATH [-p PREDICT_USING] [-i PREDICT_FILE]
 | `--volume N` | With `--quote`: pieces a year, to show the gap in money |
 | `--screen COLUMN` | With `-i`: which prices in this column are too high for their specs? The input file stays as it is |
 | `--id-column`, `--volume-column` | With `--screen`: part number, and pieces a year to rank by money |
-| `-o, --output FILE` | With `--screen`: save every row to this new CSV |
+| `-o, --output FILE` | With `-i`: the new CSV to save to |
 | `--json` | Structured JSON output |
 
 Every `-p` prediction also prints what the number is good for (`judgment` in the JSON).
@@ -197,7 +212,7 @@ p2predict -m models/my_model.model \
 p2predict -m models/my_model.model -i rfq.csv \
   --screen Quote --id-column PartNo -o rfq_checked.csv
 
-# Batch from CSV
+# Price a whole CSV: writes rfq_lines_priced.csv
 p2predict -m models/my_model.model -i rfq_lines.csv --interval 90
 ```
 

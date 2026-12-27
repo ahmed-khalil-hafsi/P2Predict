@@ -20,12 +20,13 @@ import numpy as np
 import pandas as pd
 
 from p2predict import judgment as J
-from p2predict.domain import check_part, training_domain
+from p2predict.domain import check_part, plain, training_domain
 from p2predict.engine import fit_price_model, purchase_keys, spec_keys, spec_limit
-from p2predict.explain import explain_batch, explain_row
-from p2predict.input_checks import read_parts_csv
+from p2predict.explain import explain_row
+from p2predict.input_checks import read_parts_csv, read_thousands
 from p2predict.intervals import predict_interval
 from p2predict.model_utils import coerce_features, extract_feature_info, inner_pipeline
+from p2predict.prepare_data import rows_with_a_price
 from p2predict.trained_model_io import LoadModel, SaveModel
 
 # Spaces, underscores and punctuation differ between a CSV header and however
@@ -35,26 +36,32 @@ from p2predict.trained_model_io import LoadModel, SaveModel
 _SAME_NAME = re.compile(r"[\W_]+", re.UNICODE)
 
 
-def _prices(column: pd.Series, name: str, what: str = "prices") -> np.ndarray:
-    """A numeric column, or a message naming the column that isn't one.
+def _amounts(column: pd.Series, name: str, what: str = "prices") -> np.ndarray:
+    """A column of prices or volumes; NaN where there is none to read.
 
-    A price column written as "$12.40" or a volume written as "1,000" reads as
-    all-NaN. Silently, every row then has no price to compare or no weight to
-    rank by, and the summary blames the parts instead of the column.
+    A price column written as "12.40 each" reads as all-NaN. Silently, every row
+    then has no price to compare, and the summary blames the parts instead of
+    the column. A few unreadable cells are the caller's to report.
     """
-    numbers = pd.to_numeric(column, errors="coerce").to_numpy(dtype=float)
+    numbers = pd.to_numeric(
+        read_thousands(column), errors="coerce"
+    ).to_numpy(dtype=float, copy=True)
     usable = np.isfinite(numbers) & (numbers > 0)
     if len(numbers) and usable.mean() < 0.5:
         example = next(
-            (str(v) for v, ok in zip(column, usable) if not ok and pd.notna(v)), "blank"
+            (plain(v) for v, ok in zip(column, usable) if not ok and pd.notna(v)), "blank"
         )
         raise ValueError(
-            f"Column '{name}' doesn't read as {what}: {usable.sum()} of "
-            f"{len(numbers)} values are usable (for example '{example}'). Remove "
-            "currency symbols and thousands separators, or name another column."
+            f"Column '{plain(name)}' doesn't read as {what}: {usable.sum()} of "
+            f"{len(numbers)} values are usable (for example '{example}'). Write "
+            "plain numbers without currency or unit, or name another column."
         )
-    numbers[~usable] = np.nan if what == "prices" else 0.0
+    numbers[~usable] = np.nan
     return numbers
+
+
+def _given_nothing(value) -> bool:
+    return bool(pd.isna(value))
 
 
 def _same_value(a, b) -> bool:
@@ -74,7 +81,8 @@ def train(data, target: str, features=None, *, algorithm="auto", budget="fast",
 
     Without ``features``, the most useful specs are picked and columns that
     can't be specs (part numbers, dates, near-copies of the price) are left
-    out. ``algorithm`` is "auto" (recommended), "blend", "search", or one of
+    out. So are rows without a price, zero or less included, unless
+    ``log_target`` is "off". ``algorithm`` is "auto" (recommended), "blend", "search", or one of
     "ridge", "random_forest", "xgboost".
     """
     from p2predict.feature_selection import choose_training_features
@@ -85,7 +93,7 @@ def train(data, target: str, features=None, *, algorithm="auto", budget="fast",
         data = read_parts_csv(source)
     if target not in data.columns:
         raise ValueError(f"No column '{target}'. Columns: {list(data.columns)}")
-    data = data[data[target].notna()]
+    data, _ = rows_with_a_price(data, target, log_target)
     candidates = data.drop(columns=[time_column]) if time_column else data
     choice = choose_training_features(
         candidates, target, features,
@@ -129,9 +137,13 @@ class PriceModel:
 
     # -- reading parts ------------------------------------------------------
 
-    def match_names(self, part: dict) -> tuple[dict, list[str]]:
+    def match_names(self, part: dict, exact_wins=False) -> tuple[dict, list[str]]:
         """``part`` with its keys spelled as this model spells them ("product
-        group" for "product_group"), and the keys that match nothing."""
+        group" for "product_group"), and the keys that match nothing.
+
+        ``exact_wins``: in a file, a column "weight" next to the "Weight" the
+        model knows is just another column. In a question it is a contradiction.
+        """
         known: dict[str, str | None] = {}
         for f in self.features:
             loose = _SAME_NAME.sub("", f.casefold())
@@ -143,22 +155,30 @@ class PriceModel:
             name = key if key in self.features else known.get(
                 _SAME_NAME.sub("", str(key).casefold())
             )
-            if name is None:
+            if name is None or (exact_wins and name != key and name in part):
                 ignored.append(key)
-            elif name == key or name not in part:
+            elif name == key:
                 out[name] = value
+            else:
+                other = part[name] if name in part else out.get(name, value)
+                if not _same_value(other, value):
+                    raise ValueError(
+                        f"'{plain(name)}' was given twice with different values: "
+                        f"{plain(other)} and {plain(value)}."
+                    )
+                out[name] = other
         return out, ignored
 
     def describe_spec(self, name: str) -> str:
         """What to ask the user for, e.g. "'Region' (one of: EU, US)"."""
         seen = self.categories.get(name)
         if seen:
-            shown = ", ".join(str(c) for c in seen[:6] if not pd.isna(c))
-            return f"'{name}' (such as {shown})"
+            shown = ", ".join(plain(c) for c in seen[:6] if not pd.isna(c))
+            return f"'{plain(name)}' (such as {shown})"
         box = (self.data.get("feature_domain") or {}).get(name)
         if box:
-            return f"'{name}' (a number, {box['min']:g} to {box['max']:g} so far)"
-        return f"'{name}' (a number)"
+            return f"'{plain(name)}' (a number, {box['min']:g} to {box['max']:g} so far)"
+        return f"'{plain(name)}' (a number)"
 
     def table(self, parts, strict=True) -> pd.DataFrame:
         """Parts as the model reads them. ``parts`` is a dict, a list of dicts or
@@ -168,7 +188,7 @@ class PriceModel:
         if not isinstance(parts, pd.DataFrame):
             parts = pd.DataFrame([self.match_names(p)[0] for p in parts])
         else:
-            names, _ = self.match_names({c: c for c in parts.columns})
+            names, _ = self.match_names({c: c for c in parts.columns}, exact_wins=True)
             parts = parts.rename(columns={old: new for new, old in names.items()})
         missing = [f for f in self.features if f not in parts.columns]
         if missing:
@@ -198,10 +218,21 @@ class PriceModel:
         return np.asarray(self.data["model"].predict(self.table(parts)), dtype=float)
 
     def predict_interval(self, parts, coverage=0.90) -> list:
-        """The likely range of each part: an ``IntervalResult`` per row."""
-        return predict_interval(
-            self.data["model"], self.table(parts), self.data["calibration"], coverage
+        """The likely range of each part: an ``IntervalResult`` per row.
+
+        ``low`` and ``high`` are NaN for a part missing a spec that matters: the
+        range was measured on complete parts and doesn't hold for it.
+        """
+        X = self.table(parts)
+        ranges = predict_interval(
+            self.data["model"], X, self.data["calibration"], coverage
         )
+        matter = self._specs_that_matter() if X.isna().any(axis=None) else []
+        if matter:
+            for r, gap in zip(ranges, X[matter].isna().any(axis=1)):
+                if gap:
+                    r.low = r.high = float("nan")
+        return ranges
 
     def explain(self, part):
         """What each spec adds to or takes off the price (an ``Explanation``)."""
@@ -270,16 +301,20 @@ class PriceModel:
         ``specs``, only those that move the price enough to matter."""
         counts = self.data.get("category_counts") or {}
         if specs is None:
-            from p2predict.quality import feature_signal
-
-            weights = dict(self.importances() or [])
-            total = sum(weights.values()) or 1.0
-            specs = [f for f, w in weights.items() if feature_signal(100 * w / total) != "weak"]
+            specs = self._specs_that_matter()
         return [
             (name, part[name], counts[name][str(part[name])]) for name in specs
             if name in counts
             and counts[name].get(str(part[name]), J.MIN_PARTS_PER_CATEGORY) < J.MIN_PARTS_PER_CATEGORY
         ]
+
+    def _specs_that_matter(self) -> list[str]:
+        """The specs that move the price; all of them when that isn't known."""
+        from p2predict.quality import feature_signal
+
+        weights = dict(self.importances() or [(f, 1.0) for f in self.features])
+        total = sum(weights.values()) or 1.0
+        return [f for f, w in weights.items() if feature_signal(100 * w / total) != "weak"]
 
     def importances(self) -> list | None:
         """How much each spec moves the price, biggest first."""
@@ -318,21 +353,27 @@ class PriceModel:
         model, calibration = self.data["model"], self.data.get("calibration")
         if calibration and calibration.get("residuals"):
             rows = [
-                (r.prediction, r.low, r.high)
+                # With too few checked parts for nine in ten, there is no such range.
+                (r.prediction, r.low, r.high) if r.coverage >= 0.90
+                else (r.prediction, None, None)
                 for r in predict_interval(model, X, calibration, 0.90)
             ]
         else:
             rows = [(float(p), None, None) for p in np.ravel(model.predict(X))]
         box, verdict = training_domain(self.data), self.verdict()
+        matter = self._specs_that_matter() if X.isna().any(axis=None) else []
         out = []
         for (estimate, low, high), part in zip(rows, X.to_dict("records")):
             in_domain = check_part(part, box)
+            gaps = [f for f in in_domain["missing"] if f in matter]
+            if gaps:
+                low = high = None
             out.append({
                 "estimate": estimate, "low": low, "high": high,
-                "in_domain": in_domain,
+                "in_domain": in_domain, "missing_that_matter": gaps,
                 "judgment": J.judge_part(
                     estimate, low, high, in_domain=in_domain, model_verdict=verdict,
-                    thin=self._thin(part),
+                    thin=self._thin(part), gaps=gaps,
                 ),
             })
         return out
@@ -358,11 +399,17 @@ class PriceModel:
         for key, row in zip(spec_keys(X), judged):
             fresh = unseen.get(key)
             if fresh is None or fresh <= 0 or not row["estimate"] or row["estimate"] <= 0:
-                out.append({**row, "priced_without_this_part": False})
+                out.append({
+                    **row, "priced_without_this_part": False, "with_this_part": None,
+                })
                 continue
             scale = fresh / row["estimate"]
+            # Outside its own range, the part's price rests on its own purchases
+            # and not on what similar parts cost. The user must hear both.
+            apart = row["low"] is not None and not row["low"] <= fresh <= row["high"]
             out.append({
                 **row, "estimate": fresh, "priced_without_this_part": True,
+                "with_this_part": row["estimate"] if apart else None,
                 "low": row["low"] * scale if row["low"] is not None else None,
                 "high": row["high"] * scale if row["high"] is not None else None,
             })
@@ -385,6 +432,8 @@ class PriceModel:
             quote, row["estimate"], row["judgment"],
             J.ratios_near(row["estimate"], actual, checked),
             in_domain=row["in_domain"], annual_volume=annual_volume,
+            without_this_part=row["priced_without_this_part"],
+            with_this_part=row["with_this_part"], low=row["low"], high=row["high"],
         )
         out.update(low=row["low"], high=row["high"], in_domain=row["in_domain"],
                    priced_without_this_part=row["priced_without_this_part"])
@@ -409,9 +458,9 @@ class PriceModel:
                 raise ValueError(f"No column '{column}'. Columns: {list(parts.columns)}")
         parts = parts.reset_index(drop=True)
         X = self.table(parts, strict=False)
-        paid = _prices(parts[price_column], price_column)
+        paid = _amounts(parts[price_column], price_column)
         volume = (
-            _prices(parts[volume_column], volume_column, "pieces a year")
+            _amounts(parts[volume_column], volume_column, "pieces a year")
             if volume_column else np.ones(len(parts))
         )
         actual, checked = J.checked_prices(self.data)
@@ -422,24 +471,20 @@ class PriceModel:
         rows = []
         for i, judged in enumerate(self._without_this_part(self._judged(X), X)):
             estimate, low, high = judged["estimate"], judged["low"], judged["high"]
-            where = {"position": "cannot_judge", "this_far": None}
-            if not np.isfinite(paid[i]) or paid[i] <= 0:
-                note = "no price"
-            elif judged["in_domain"]["status"] == "out_of_domain" or (
-                judged["in_domain"]["status"] != "in_domain"
-                and not judged["priced_without_this_part"]
-            ):
-                # A row the model was trained on is inside the data by definition
-                # — a half-empty spec column shouldn't drop it from its own
-                # price list — but a part unlike anything here still can't be
-                # judged, trained on or not.
-                note = judged["in_domain"]["say_to_user"]
-            elif estimate <= 0:
-                note = "no usable estimate"
+            where, obstacle = J.standing(
+                paid[i], estimate, judged["judgment"],
+                J.ratios_near(estimate, actual, checked), in_domain=judged["in_domain"],
+                without_this_part=judged["priced_without_this_part"], low=low, high=high,
+            )
+            if not np.isfinite(paid[i]):
+                note = "no readable price"
             else:
-                where, note = J.quote_position(
-                    paid[i], estimate, J.ratios_near(estimate, actual, checked)
-                ), ""
+                note = {
+                    None: "", "no_estimate": "no usable estimate",
+                    "outside": judged["in_domain"]["say_to_user"],
+                    "missing": judged["in_domain"]["say_to_user"],
+                    "too_rough": "the likely range for this part is too wide",
+                }[obstacle]
             judgeable = where["position"] not in ("cannot_judge", "check_units")
             rows.append({
                 "id": parts[id_column].iloc[i] if id_column else f"row {i + 1}",
@@ -447,7 +492,7 @@ class PriceModel:
                 "over_pct": 100 * (paid[i] / estimate - 1) if judgeable else np.nan,
                 "money_over": (paid[i] - estimate) * volume[i] if judgeable else np.nan,
                 "position": where["position"], "this_far": where["this_far"],
-                "note": note,
+                "decision": judged["judgment"]["decision"], "note": note,
             })
         table = pd.DataFrame(rows)
         table["_first"] = table["position"].eq("unusually_high")
@@ -455,11 +500,14 @@ class PriceModel:
             ["_first", "money_over"], ascending=False, na_position="last", kind="stable"
         ).drop(columns="_first")
         return table, self._screening_summary(
-            table, same, len(checked), bool(trained),
+            table, same, len(checked), bool(trained), price_column,
+            int((table["position"].eq("unusually_high")
+                 & table["money_over"].isna()).sum()),
         )
 
     def _screening_summary(self, table, n_same: int, n_checked: int,
-                           knows_history: bool) -> dict:
+                           knows_history: bool, price_column: str,
+                           n_no_volume: int) -> dict:
         count = table["position"].value_counts()
         high = int(count.get("unusually_high", 0))
         units = int(count.get("check_units", 0))
@@ -468,6 +516,7 @@ class PriceModel:
         by_chance = round(judged * J.UNUSUAL_SHARE)
         own_history = n_same > len(table) / 2
         verdict = self.verdict()
+        whole_file = False
         if judged == 0:
             say, step = "I can't judge any of these prices with this model.", (
                 "Check that the file is about the same kind of parts."
@@ -482,7 +531,10 @@ class PriceModel:
                 "No calls needed on price."
             )
         else:
-            say = f"{high} of {judged} prices are unusually high for their specs."
+            say = (
+                f"{high} of {judged} prices in '{plain(price_column)}' are unusually "
+                "high for their specs."
+            )
             say += (
                 " This is the file the model learned from, so these are simply its "
                 "most expensive parts for what they are. Some will have a good reason "
@@ -491,6 +543,32 @@ class PriceModel:
                 "list, not proof."
             )
             step = "Ask about the top of the list first: that is where most money is."
+        ratio = table["paid"] / table["estimate"]
+        ratio = float(ratio[~table["position"].isin(["cannot_judge", "check_units"])].median())
+        n_low = int(count.get("unusually_low", 0))
+        if judged >= 5 and max(high, n_low) > judged / 2:
+            # One supplier can be expensive. A whole file that is off the same way
+            # is a file on another basis.
+            whole_file = True
+            say = (
+                f"{max(high, n_low)} of {judged} prices in '{plain(price_column)}' are far "
+                f"{'above' if high > n_low else 'below'} your history, typically "
+                f"{ratio:.2g} times it. When a whole file is off the same way, the "
+                "usual reason is another currency, another unit or older prices."
+            )
+            step = (
+                "Ask the user which currency, unit and date these prices have before "
+                "calling anyone."
+            )
+        if n_no_volume and not whole_file:
+            say += (
+                f" {n_no_volume} of them had no readable yearly volume, so what is "
+                "lost there isn't known; look for it at the end of the list."
+            )
+            step = (
+                "Ask for the missing volumes, or look at those parts by hand: the "
+                "biggest one may be among them."
+            )
         if verdict in ("unreliable", "insufficient_data") and judged:
             say += " The model itself is weak, so check a few by hand before calling anyone."
         if units:
@@ -512,10 +590,13 @@ class PriceModel:
             "n_parts": len(table), "worth_a_call": high,
             "expected_by_chance": None if own_history else by_chance,
             "already_bought": n_same,
+            "price_column_used": price_column, "without_volume": n_no_volume,
             "check_units": units, "not_judged": skipped,
             "judgment": {
-                "decision": "negotiate" if high and verdict in (
-                    "trustworthy", "usable", "unknown") else "compare_only",
+                "decision": "negotiate" if not whole_file and (
+                    table.loc[table["position"].eq("unusually_high"), "decision"]
+                    .isin(["benchmark", "negotiate"]).any()
+                ) else "compare_only",
                 "say_to_user": say, "next_step": step,
                 "never_say": ["These suppliers are overcharging.", "You will save this much."],
             },
@@ -540,7 +621,7 @@ class PriceModel:
             history = read_parts_csv(history, text_columns=self.categories)
         if self.target not in history.columns:
             raise ValueError(f"The history has no '{self.target}' column.")
-        price = pd.to_numeric(history[self.target], errors="coerce")
+        price = pd.to_numeric(read_thousands(history[self.target]), errors="coerce")
         history, price = history[price > 0], price[price > 0]
         if history.empty:
             raise ValueError("The history holds no prices.")
@@ -573,7 +654,11 @@ class PriceModel:
         out = {"n_similar": len(near), "purchases": found,
                "judgment": judged["judgment"]}
         if not len(near):
-            out["say_to_user"] = "You haven't bought anything close to this part before."
+            blank = [f for f in self._specs_that_matter() if _given_nothing(target[f])]
+            out["say_to_user"] = (
+                f"I can't look for similar parts without {', '.join(map(self.describe_spec, blank))}."
+                if blank else "You haven't bought anything close to this part before."
+            )
             return out
         middle = float(np.median(prices))
         out.update(median_paid=middle, range_paid=[float(prices.min()), float(prices.max())])

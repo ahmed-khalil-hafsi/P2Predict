@@ -40,9 +40,27 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 - **A quote written as "1.5k", "12 cents" or "12.4 per thousand" is refused** rather than read as 1.50, 12.00 and 12.40. A currency symbol or code is still fine.
 - **A half-empty spec column no longer drops rows from the screening of your own price list.**
 - **A price or volume column that isn't numbers names the column**, instead of reporting that none of the parts could be judged, or silently losing the ranking by money.
-- **Very small files no longer crash training.** With 10 parts, and up to 37 with a time column and the thorough budget, the original search could compare its candidates on a single part, where the score is undefined. It now compares them on every part. Below that it says there are too few parts, how many it found, and how many to bring.
+- **Very small files no longer crash training.** With few parts, the original search could compare its candidates on a single part, where the score is undefined. It now compares them on every part. Below that it says there are too few parts, how many it found, and how many to bring.
 - **A file that isn't a P2Predict model, or is damaged, is named in a clear error** in the CLI (`unreadable_model`), Python (`ValueError`) and the MCP tools, instead of a traceback.
 - **An infinite spec value is refused by name** instead of surfacing scikit-learn's own complaint.
+
+### Fixed after an independent review of this version
+- **Pricing a CSV from the command line no longer touches your file.** `p2predict -i rfq.csv` now writes `rfq_priced.csv` (or the file named with `-o`). It used to rewrite the input, and damaged it: part number `000123` became `123` and `1E5` became `100000.0`. This was already so in v1.4.0. Every cell is now copied as typed, a column you already have is never replaced, and each row gets a `decision` and a `note`. **Scripts that read the prices from the input file must read the new one**, where the column is called `<target>_predicted`.
+- **A part with a missing spec that matters gets no likely range and no verdict on a quote.** With the main spec missing, a "nine in ten" range held for one part in five.
+- **Repeat purchases of one part no longer count as many parts**, neither for how well a supplier is known nor in the checks behind accuracy and ranges. A file with many repeats can show wider ranges than before.
+- **`predict` and `check_quote` no longer contradict each other** about a part you have bought before: when your own purchases and similar parts disagree, both figures are given.
+- **Prices of zero or less are left out of training and listed**, instead of being learned from.
+- **Ambiguous dates are refused** instead of being read month first.
+- **A range reports the coverage it can support.** With 20 parts, 90% and 99% ranges were the same range.
+- **`find_overpriced`** keeps a part with an unreadable volume visible instead of treating it as zero, recognises a whole file that is off the same way (currency, unit or old prices), asks when there are two price columns, and keeps leading zeros in part numbers.
+- **A quote written as `40¢`, `40%`, `~40` or `40 pcs` is refused**; a stated currency is repeated back with a note that nothing was converted.
+- **A CSV row longer than its header is refused** instead of shifting every column. `1,200` in a price or volume column is read as 1200.
+- **Specs that most parts don't have (no holes, no options) are no longer erased** by `--feature-outliers winsorize`, and a single zero in a size column no longer distorts the price formula.
+- **A column whose name starts like another's gets its own credit** in explanations.
+- **In small files, the main spec is less often mistaken for a copy of the price.**
+- **Columns with thousands of different values train faster**, and long value lists are shortened in agent replies.
+- **Every `--json` error is JSON**, including mistyped options. Names with `[`, `$` or `:` no longer break the output, the report or the model's file name, and output through a Windows pipe no longer crashes.
+- **Text cells that a spreadsheet would run as a formula** get an apostrophe in the files `--screen` and `find_overpriced` create.
 
 ### Improved for small and local models
 - The server instructions are a short table of which tool answers which question. `model_id` can be left out when there is one model, spec names match regardless of case and spacing, a missing spec comes back as a question for the user, and errors say what to do next.
@@ -50,7 +68,7 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 ### Fixed
 - **The same spec gets the same price however it is spelled.** JSON `true` against a CSV's `True`, `8` against `8.0`, or "texas instruments" against "Texas Instruments" did not match the trained category, so the part was priced as an average one and could still be reported as in range. Values are now matched to the trained category first. A number with a unit ("20 pins") was silently treated as blank; it is now refused with a clear message, or flagged `unknown` when it sits in one row of a file.
 - **`what_if` no longer vouches for a supplier or a value the model has never seen.** It now returns the same `in_domain` block as `predict`, and that caps its verdict.
-- **Batch prediction in the CLI no longer replaces the prices in your file.** If the CSV already has a column named like the target, estimates go to `<target>_predicted`. Your other cells are written back unchanged, and a failed write leaves the original file intact.
+- **Batch prediction in the CLI no longer replaces the prices in your file.** Estimates go to `<target>_predicted`, and a failed write leaves no half-written file.
 - **An empty or malformed CSV no longer shuts down the MCP server.** The shared CSV loader exited the process, which is right for the CLI and fatal for a server: `train` and `propose_training_plan` never answered and every later call failed. They now return an error.
 - **"NA" (North America) and "None" (as in no coating) are kept as values in text columns.** pandas reads both as missing by default, so North American parts lost their region in training and were priced as something else. They still count as missing in number and true/false columns; blanks, `N/A`, `null` and `nan` are missing everywhere. Retrain a model whose data uses these values to benefit; until then it prices those parts as it did before.
 - **A part with a blank spec is no longer reported as "looks like the ones the model was built on".** The `in_domain` block now has the status `unknown`, lists the gaps in a new `missing` field, and says the model filled them in.
@@ -62,7 +80,7 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 - **`generate_report` can no longer overwrite the user's files.** `output_path` must end in `.pdf` and must not exist yet. The default path next to the model can still be regenerated.
 
 ### Added
-- **Semicolon and tab separated CSVs, decimal commas, thousands separators, gzip and Windows encodings are read automatically**, for training and batch prediction, in the CLI and over MCP. The CLI writes batch results back in the format the file came in. A file where `1.250` could mean either 1250 or 1.25 is refused rather than guessed at.
+- **Semicolon and tab separated CSVs, decimal commas, thousands separators, gzip and Windows encodings are read automatically**, for training and batch prediction, in the CLI and over MCP. The CLI writes batch results in the format the file came in. A file where `1.250` could mean either 1250 or 1.25 is refused rather than guessed at.
 
 ### Performance
 - **Auto training is faster on files of up to 5,000 rows, for the same models**: on a 4-core machine about 7.5 s to 5–6 s at 200 rows and 10 s to 9 s at 3,000. Candidates were each starting a thread per core inside a search that already used every core. Larger files train as before.

@@ -145,20 +145,20 @@ pip install -e .
 pip install 'kagglehub>=0.4.1'
 echo "YOUR_KAGGLE_TOKEN" > ~/.kaggle/api_token && chmod 600 ~/.kaggle/api_token
 
-cd case-studies/used-cars
+# Run everything from the repository root
 
 # 2. Fetch the dataset (~1.4 GB extracted)
-python fetch_data.py
+python case-studies/used-cars/fetch_data.py
 
 # 3. Clean and prepare data
-python prepare_data.py
+python case-studies/used-cars/prepare_data.py
 
 # 4. Train the model 
 #    Note: We warn on target outliers to keep the right tail, but drop feature outliers (typos).
 #    The --report flag generates the PDF automatically.
 p2predict-train \
   --engine search \
-  -i data/vehicles_training.csv \
+  -i case-studies/used-cars/data/vehicles_training.csv \
   -t price \
   -tf year,odometer,manufacturer,condition,fuel,transmission,drive,type,state,paint_color \
   --outliers warn \
@@ -167,11 +167,11 @@ p2predict-train \
   --report assets/model_quality_report.pdf
 
 # 5. Generate predictions, ranges, SHAP, and what-if scenarios
-python predict_examples.py
+python case-studies/used-cars/predict_examples.py
 
 # 6. Extract dimensional sweeps and generate charts
-python extract_insights.py
-python generate_charts.py
+python case-studies/used-cars/extract_insights.py
+python case-studies/used-cars/generate_charts.py
 ```
 
 ### Quick Path (No Kaggle Account Needed)
@@ -179,16 +179,16 @@ python generate_charts.py
 If you just want to test the workflow without a Kaggle account, we included a scrubbed 5,000-row sample dataset. The metrics will be rougher due to the small sample size, but the pipeline will run end-to-end.
 
 ```bash
-cd case-studies/used-cars
+# Run everything from the repository root
 p2predict-train \
   --engine search \
-  -i data-sample/vehicles_sample.csv \
+  -i case-studies/used-cars/data-sample/vehicles_sample.csv \
   -t price \
   -tf year,odometer,manufacturer,condition,fuel,transmission,drive,type,state,paint_color \
   --outliers warn \
   --feature-outliers drop \
   --budget thorough
-python predict_examples.py
+python case-studies/used-cars/predict_examples.py
 ```
 
 ## Limitations 
