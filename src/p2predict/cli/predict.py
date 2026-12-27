@@ -1,5 +1,7 @@
+import math
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 import click
@@ -15,6 +17,7 @@ from p2predict.cmdline_io import print_logo
 from p2predict.explain import Explanation, explain_batch, explain_row, top_drivers
 from p2predict.input_checks import CsvReadError, read_parts_csv, write_parts_csv
 from p2predict.intervals import coverage_health, predict_interval
+from p2predict.judgment import money
 from p2predict.json_output import JSON_SCHEMA_VERSION, emit, emit_error
 # NOTE: the JSON serializers (_interval_per_row, _explanation_to_dict,
 # _whatif_to_dict) are defined LOCALLY below, on purpose. They are NOT imported
@@ -29,6 +32,7 @@ from p2predict.model_utils import (
     extract_feature_info as _extract_feature_info,
     inner_pipeline as _inner_pipeline,
 )
+from p2predict.price_model import PriceModel
 from p2predict.trained_model_io import LoadModel
 from p2predict.whatif import (
     WhatIfResult,
@@ -412,6 +416,49 @@ def _print_whatif(console, result: WhatIfResult, target_name: str) -> None:
         )
 
 
+def _print_judgment(console, judgment: dict) -> None:
+    style = {"benchmark": "green", "negotiate": "green", "compare_only": "yellow",
+             "get_quote": "red"}[judgment["decision"]]
+    console.print(Panel(
+        f"{judgment['say_to_user']}\n[bold]Next:[/bold] {judgment['next_step']}",
+        title="What this is good for", border_style=style,
+    ))
+
+
+def _screen(price_model, path, price_column, id_column, volume_column, output,
+            response, json_mode, console):
+    """--screen: rank a file of prices by how far they sit above their specs."""
+    if output and os.path.exists(output):
+        _abort(json_mode, console, "file_exists", f"'{output}' already exists.")
+    try:
+        parts = read_parts_csv(path, text_columns=price_model.categories)
+        table, summary = price_model.find_overpriced(
+            parts, price_column, id_column=id_column, volume_column=volume_column
+        )
+    except (CsvReadError, ValueError) as exc:
+        _abort(json_mode, console, "bad_input", str(exc))
+    if output:
+        write_parts_csv(table, output, parts.attrs["csv_format"])
+    response["judgment"] = summary.pop("judgment")
+    response["screening"] = {
+        **summary, "saved_to": output, "parts": table.to_dict("records"),
+    }
+    if not json_mode:
+        _print_judgment(console, response["judgment"])
+        view = Table(show_header=True, header_style="bold magenta")
+        for name in ("Part", "Price", "Estimate", "Over",
+                     "Over a year" if volume_column else "Over a piece"):
+            view.add_column(name, justify="left" if name == "Part" else "right")
+        for row in table[table["position"].eq("unusually_high")].head(15).to_dict("records"):
+            view.add_row(str(row["id"]), money(row["paid"]), money(row["estimate"]),
+                         f"{row['over_pct']:+.0f}%", money(row["money_over"]))
+        if view.row_count:
+            console.print(view)
+        if output:
+            console.print(f"Every row saved to {output}", style="bold green")
+    return table["estimate"].to_numpy()
+
+
 class _PredictCommand(click.Command):
     # `p2predict train` is the natural guess, but training is its own binary.
     def parse_args(self, ctx, args):
@@ -449,12 +496,37 @@ class _PredictCommand(click.Command):
                    'CSV row 0 from -i) and compares it to a counterfactual '
                    'where one or more features change. Same format as -p, '
                    'e.g. --whatif "Region:EU,Supplier:B".')
+@click.option("--quote", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="With -p: is this supplier price fair for the part?")
+@click.option("--volume", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="With --quote: pieces per year, to show the gap in money.")
+@click.option("--screen", "screen_column", default=None, metavar="PRICE_COLUMN",
+              help="With -i: which prices in this column are too high for their "
+                   "specs? Leaves the input file as it is.")
+@click.option("--id-column", default=None,
+              help="With --screen: the column with the part number.")
+@click.option("--volume-column", default=None,
+              help="With --screen: pieces per year, to rank by money.")
+@click.option("-o", "--output", type=click.Path(dir_okay=False), default=None,
+              help="With --screen: save every row to this new CSV file.")
 @click.option("--json", "json_mode", is_flag=True, default=False,
               help="Emit machine-readable JSON to stdout instead of "
                    "Rich-formatted tables. Useful for agents and scripts. "
                    "See p2predict.json_output for the schema.")
-def main(model, predict_using, predict_file, explain_flag, interval_coverage,
-         whatif_spec, json_mode):
+def main(**options):
+    """Every ValueError the model stack raises is a message for the user, not a
+    crash: under --json it has to come back as a JSON error document."""
+    json_mode = options["json_mode"]
+    try:
+        _run(**options)
+    except ValueError as exc:
+        console = Console(file=open(os.devnull, "w")) if json_mode else Console()
+        _abort(json_mode, console, "invalid_input", str(exc))
+
+
+def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
+         whatif_spec, quote, volume, screen_column, id_column, volume_column, output,
+         json_mode):
     # Under --json, redirect Rich's console to /dev/null so any
     # console.print() that escapes a guard does not corrupt the JSON
     # document on stdout. The schema is the contract; this is the belt.
@@ -467,6 +539,23 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
         print("")
         print_logo()
         print("")
+
+    for name, value in (("--quote", quote), ("--volume", volume)):
+        if value is not None and not math.isfinite(value):
+            _abort(json_mode, console, "bad_number",
+                   f"{name} must be a number above zero.")
+    if output and not Path(output).expanduser().parent.is_dir():
+        _abort(json_mode, console, "bad_output_path",
+               f"there is no folder for '{output}'. Create it, or give a path in "
+               "a folder that exists.")
+    if screen_column and predict_using:
+        _abort(json_mode, console, "conflicting_options",
+               "--screen reads prices from a file (-i); -p prices one part. Use "
+               "one or the other.")
+    if screen_column and (explain_flag or interval_coverage or whatif_spec):
+        _abort(json_mode, console, "conflicting_options",
+               "--screen already reports a range and a position for every row; "
+               "--explain, --interval and --whatif are for a single part (-p).")
 
     if not model:
         if json_mode:
@@ -538,6 +627,18 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
                "--whatif is not supported in batch mode (-i). "
                "Use -p to specify a base scenario.")
 
+    for given, needed, name, other in (
+        (quote is not None, predict_using, "--quote", "-p"),
+        (volume is not None, quote is not None, "--volume", "--quote"),
+        (screen_column, predict_file, "--screen", "-i"),
+        (id_column or volume_column or output, screen_column,
+         "--id-column, --volume-column and --output", "--screen"),
+    ):
+        if given and not needed:
+            _abort(json_mode, console, "bad_options", f"{name} only works with {other}.")
+
+    price_model = PriceModel(loaded)
+
     # Build the JSON response throughout. Mode-dependent blocks get
     # added as we go; we emit the whole thing at the end under --json.
     response: dict = {
@@ -568,10 +669,22 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
             {"input": features_dict, "prediction": float(y[0])}
         ]
 
+        part = features_df[loaded["features"]]
+        if quote is not None:
+            checked = price_model.check_quote(part, quote, annual_volume=volume)
+            response["quote"] = checked
+            judgment = checked["judgment"]
+        else:
+            judgment = price_model.estimate(part)["judgment"]
+        response["judgment"] = judgment
+        if not json_mode:
+            _print_judgment(console, judgment)
+            for question in response.get("quote", {}).get("ask_the_supplier", []):
+                console.print(f"  • {question}")
+
         if interval_coverage is not None:
             [interval_result] = predict_interval(
-                trained, features_df[loaded["features"]],
-                calibration, coverage=interval_coverage / 100.0,
+                trained, part, calibration, coverage=interval_coverage / 100.0,
             )
             if not json_mode:
                 print("")
@@ -619,6 +732,15 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
                 print("")
                 _print_whatif(console, whatif_result, target_name)
             response["whatif"] = _whatif_to_dict(whatif_result)
+            judgment = price_model.judge_what_if(part, changes, whatif_result)["judgment"]
+            response["whatif_judgment"] = judgment
+            if not json_mode:
+                _print_judgment(console, judgment)
+
+    elif predict_file and screen_column:
+        response["mode"] = "screen"
+        y = _screen(price_model, predict_file, screen_column, id_column, volume_column,
+                    output, response, json_mode, console)
 
     elif predict_file:
         response["mode"] = "batch"
@@ -723,6 +845,7 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
         features_df = _inline_part(features_dict)
         y = trained.predict(features_df)
         features_df["prediction"] = y
+        judgment = price_model.estimate(features_df[loaded["features"]])["judgment"]
 
         table = Table(title="Prediction Results", show_header=True, header_style="bold magenta")
         for column in features_df.columns:
@@ -735,6 +858,7 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
             f"\n[bold]Predicted {loaded['target_feature']}:[/bold] "
             f"[yellow]{prediction_value:.2f}[/yellow]"
         )
+        _print_judgment(console, judgment)
         if interval_coverage is not None:
             print("")
             [interval_result] = predict_interval(

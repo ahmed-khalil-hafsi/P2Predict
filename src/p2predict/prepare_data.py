@@ -14,7 +14,7 @@ def prepare_data(data, selected_columns, target_column, time_column=None, test_s
         selected_columns = [c for c in selected_columns if c != time_column]
         data = data.sort_values(time_column).reset_index(drop=True)
 
-    X = data[selected_columns]
+    X = normalise_types(data[selected_columns])
     y = data[target_column]
     numerical_cols, categorical_cols = Get_Column_Types(X)
 
@@ -35,14 +35,47 @@ def select_features(data, columns):
     return data[columns]
 
 
+def normalise_types(X):
+    """Specs as the pipeline reads them: every number a float64, everything
+    else an object column of labels.
+
+    A DataFrame handed in from Python can carry int16, nullable Int64, string
+    or category columns. Those used to fall through ``Get_Column_Types``, so a
+    spec that drives the price was silently given to no transformer at all and
+    every part was priced as if it had the same value.
+    """
+    out = {}
+    for name in X.columns:
+        column = X[name]
+        if pd.api.types.is_bool_dtype(column) or isinstance(
+            column.dtype, pd.CategoricalDtype
+        ):
+            out[name] = column.astype(object)
+        elif pd.api.types.is_numeric_dtype(column):
+            out[name] = pd.to_numeric(column, errors="coerce").astype("float64")
+        elif pd.api.types.is_string_dtype(column) and column.dtype != object:
+            out[name] = column.astype(object).where(column.notna(), None)
+        else:
+            out[name] = column
+    return pd.DataFrame(out, index=X.index)
+
+
 def Get_Column_Types(X):
-    numerical_cols = X.select_dtypes(
-        include=["int64", "float64", "int32", "float32"]
-    ).columns
+    numerical_cols = X.select_dtypes(include=["number"]).columns
     # On current pandas (2.x/3.x), "object" implicitly covers string columns.
     # Pandas 4 plans to change that — we'll add "str" / pd.StringDtype here
     # when the runtime exposes it without raising on older versions.
     categorical_cols = X.select_dtypes(
-        include=["object", "bool", "category"]
+        include=["object", "bool", "category", "string", "boolean"]
     ).columns
+    unusable = [
+        c for c in X.columns
+        if c not in numerical_cols and c not in categorical_cols
+    ]
+    if unusable:
+        kinds = ", ".join(f"'{c}' ({X[c].dtype})" for c in unusable)
+        raise ValueError(
+            f"P2Predict can't price on {kinds}. Drop the column, or pass a date "
+            "column as the time column instead of as a spec."
+        )
     return numerical_cols, categorical_cols

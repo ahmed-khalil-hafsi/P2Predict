@@ -50,11 +50,51 @@ Entry point: `p2predict mcp --models-dir /path/to/models` (`p2predict-mcp` is th
 
 `p2predict-mcp --print-config` emits a ready-to-paste client config for the running install — absolute command path (MCP clients don't inherit `PATH`) with JSON escaping handled, so it is also the reliable way for an agent to register the server on a user's machine.
 
-All 12 tools are documented in [INSTALL.md](INSTALL.md#what-the-agent-can-do-mcp-tools). The server runs over stdio — no network, no data leaves disk. CPU-bound calls (predict, explain, train) run via `asyncio.to_thread()` to keep the event loop responsive.
+All 15 tools are documented in [INSTALL.md](INSTALL.md#what-the-agent-can-do-mcp-tools). The server runs over stdio — no network, no data leaves disk. CPU-bound calls (predict, explain, train) run via `asyncio.to_thread()` to keep the event loop responsive.
 
 **Only load `.model` files you trust.** A `.model` file is a joblib (pickle) archive, as for every scikit-learn and XGBoost model, and loading one can run code. Load models you trained yourself or received from someone you trust, never one from an unknown source. The server only reads `.model` files inside `--models-dir`: a `model_id` containing a path separator is rejected as `model_not_found`, and the target column name is made filename-safe when a trained model is saved.
 
 Source: [`src/p2predict/mcp/server.py`](src/p2predict/mcp/server.py)
+
+### The judgment layer
+
+Every answer about a part starts with a `judgment`, computed in [`judgment.py`](src/p2predict/judgment.py), so the quality of the advice does not depend on the agent:
+
+```json
+{
+  "judgment": {
+    "decision": "negotiate",
+    "say_to_user": "Your history points to about 14.70. Nine times in ten, a part like this costs between 12.40 and 17.30. Good for opening the conversation, not for fixing the price.",
+    "next_step": "Open the conversation with it and ask what justifies a difference. Don't present it as the price.",
+    "never_say": ["This part should cost exactly this much.", "The supplier is overcharging."],
+    "because": ["the likely range is moderate"]
+  }
+}
+```
+
+| `decision` | The number may be used to | Given when |
+|---|---|---|
+| `benchmark` | set a target price | the part is like the history, the model is precise and even-handed, and the range is tight |
+| `negotiate` | open a conversation | the range is moderate, or something about the part or model is not known |
+| `compare_only` | compare options, not levels | the model runs high or low, there are too few parts to check it on, or a supplier or material that matters was seen on fewer than five parts |
+| `get_quote` | nothing | the part is unlike the history, or the range is too wide |
+
+Rules only ever lower a decision. The thresholds are judgment calls about how buyers use a number, not measured optima. They sit at the top of `judgment.py` and `quality.py`.
+
+**Quotes.** `check_quote` compares the gap between a quote and its estimate with the model's own misses on parts it had not seen. If at most 5% of those parts were this far above their estimate, the quote is `unusually_high`; up to 25%, `high_side`. A 30% gap is therefore unusual for a precise model and ordinary for a rough one. A quote more than 20 times off is reported as a likely unit or currency mix-up. `find_overpriced` applies the same test to a whole file. Parts that were in the training file are compared with an estimate made without them.
+
+**Your own price list.** A part whose specs the model was trained on is compared
+with the estimate from the folds that never saw it (`priced_without_this_part`),
+so a price cannot vouch for itself; `check_quote` and `find_overpriced` use the
+same rule and so cannot disagree about the same part. `already_bought` counts the
+rows whose specs *and* price are in the training file, which is what tells an RFQ
+of familiar parts apart from the price list the model learned from. Models trained
+with `--engine search` carry these estimates too, from a 5-fold refit, up to
+20,000 rows; above that, and for models saved by earlier versions, the screening
+summary says it cannot tell. Treat the result as a call list, not a full audit: a
+file checked against a model trained on it still hides many overpriced parts.
+
+**Careless callers.** `model_id` can be left out when there is one model. Spec names match regardless of case, spaces and underscores. A missing spec comes back as a question to ask the user, a wrong model name as the list of real ones, and an ambiguous price such as `1,234` is refused. Tools never overwrite a file.
 
 ---
 
@@ -68,7 +108,7 @@ Both commands ship full `--help` (`p2predict-train --help`, `p2predict --help`),
 p2predict-train --input examples/example.csv --target Price
 ```
 
-Auto-mode cross-validates Ridge, Random Forest, and XGBoost, picks the best, and saves the model. It picks up to `--max-features` spec columns itself, never choosing target-leakage columns, ID-like text columns (part numbers, descriptions) or single-value columns, and says what it left out. The MCP `train` and `propose_training_plan` tools use the same rules, so a CSV gets the same specs on every surface. Columns you name with `-tf` are used as given, except single-value ones, which are left out with a note; a leaky `-tf` column aborts unless you pass `--allow-leaky-features`.
+Auto-mode trains the [blend](#engines), checks it on every part, and saves the model. It picks up to `--max-features` spec columns itself, never choosing target-leakage columns, ID-like text columns (part numbers, descriptions) or single-value columns, and says what it left out. The MCP `train` and `propose_training_plan` tools use the same rules, so a CSV gets the same specs on every surface. Columns you name with `-tf` are used as given, except single-value ones, which are left out with a note; a leaky `-tf` column aborts unless you pass `--allow-leaky-features`.
 
 | Flag | Description |
 |---|---|
@@ -79,7 +119,8 @@ Auto-mode cross-validates Ridge, Random Forest, and XGBoost, picks the best, and
 | `--interactive`, `-c` | Guided interactive mode |
 | `--verbose`, `-v` | Verbose progress output |
 | `--training_features`, `-tf` | Comma-separated features to use |
-| `--max-features` | Max features in auto mode (default 6) |
+| `--engine` | Auto mode: `auto` (default), `blend` or `search`. See [Engines](#engines) |
+| `--max-features` | Most specs auto mode picks by itself (default 10 for the blend, 6 for the search) |
 | `--allow-leaky-features` | Train on a `-tf` column that looks like target leakage (otherwise aborts) |
 | `--budget`, `-b` | HPO budget: `fast` (default) or `thorough` |
 | `--tune / --no-tune` | Expert mode: run hyperparameter tuning |
@@ -123,7 +164,14 @@ p2predict -m MODEL_PATH [-p PREDICT_USING] [-i PREDICT_FILE]
 | `--explain` | Per-feature SHAP attribution |
 | `--interval N` | Likely range at N% coverage |
 | `--whatif "F:V,..."` | Counterfactual comparison |
+| `--quote PRICE` | With `-p`: is this supplier price fair? |
+| `--volume N` | With `--quote`: pieces a year, to show the gap in money |
+| `--screen COLUMN` | With `-i`: which prices in this column are too high for their specs? The input file stays as it is |
+| `--id-column`, `--volume-column` | With `--screen`: part number, and pieces a year to rank by money |
+| `-o, --output FILE` | With `--screen`: save every row to this new CSV |
 | `--json` | Structured JSON output |
+
+Every `-p` prediction also prints what the number is good for (`judgment` in the JSON).
 
 Examples:
 
@@ -141,46 +189,70 @@ p2predict -m models/my_model.model \
   -p "Weight:25,Region:EU,Size:Standard" \
   --whatif "Region:CN" --interval 90
 
+# Is this quote fair?
+p2predict -m models/my_model.model \
+  -p "Weight:25,Region:EU,Size:Standard" --quote 2.40 --volume 20000
+
+# Which lines of this RFQ deserve a call?
+p2predict -m models/my_model.model -i rfq.csv \
+  --screen Quote --id-column PartNo -o rfq_checked.csv
+
 # Batch from CSV
 p2predict -m models/my_model.model -i rfq_lines.csv --interval 90
 ```
 
 ---
 
+## Engines
+
+| | `blend` (default) | `search` |
+|---|---|---|
+| What it is | A weighted average of a ridge regression on log specs, extremely randomised trees and XGBoost, all predicting the log of the price. The weights are learned from out-of-fold estimates and add up to 1 | The best of Ridge, Random Forest and XGBoost after a cross-validated parameter search |
+| Trained on | every part | 80% of the parts |
+| Checked on | every part, each priced by models that never saw its specs (5 folds, 10 with `--budget thorough`) | the other 20% |
+| Specs picked automatically | up to 10 | up to 6 |
+
+`auto` uses the blend unless one of these holds: a `--time-column` is given (the blend does not split by date), a price is zero or negative, `--log-target off`, fewer than 20 parts, or more than 3,000 parts, where the lead shrinks and the model files grow large. Naming one algorithm (`--expert -a ridge`) works as before.
+
+**Two accuracy figures.** Many price files contain the same specs several times. A model tested on a part whose twin it was trained on looks better than it is on a new part, so the blend keeps identical specs in one fold. When 5% or more of the rows are repeats, the quality report gives both figures: for new parts and for specs already bought.
+
+**Explanations** stay exact. Shapley values add up across a weighted sum of models, so the blend's breakdown is the same weighted sum of its members' breakdowns.
+
+Measurements, limits and how to reproduce them: [research/blend_engine.md](research/blend_engine.md).
+
+---
+
 ## Python API
 
 ```python
-import pandas as pd
-from p2predict import (
-    auto_train,           # CV-based model selection (Ridge/RF/XGBoost)
-    explain,              # exact SHAP attribution per prediction
-    predict_interval,     # conformal "likely range" (coverage holds for exchangeable data)
-    what_if,              # base vs counterfactual comparison
-    load_model, save_model,
-)
-from p2predict.prepare_data import prepare_data
-from p2predict.intervals import compute_calibration_residuals
+import p2predict
 
-data = pd.read_csv("purchases.csv")
-features = ["Weight", "Region", "Supplier", "Size"]
+# A CSV path or a DataFrame. Specs are picked for you unless you pass features=[...]
+model = p2predict.train("purchases.csv", target="Price")
+print(model.quality()["assessment"]["headline"])
 
-# Train (cross-validated model selection across three algorithms).
-X_train, X_test, y_train, y_test, num, cat = prepare_data(data, features, "Price")
-model, algorithm, scores, log_target = auto_train(X_train, y_train, num, cat)
+part = {"Weight": 15, "Region": "EU", "Supplier": "A", "Size": "Standard"}
+answer = model.estimate(part)                  # estimate, low, high, in_domain, judgment
+print(answer["judgment"]["say_to_user"])
 
-# Inference + per-feature attribution.
-new_part = pd.DataFrame([{"Weight": 15, "Region": "EU",
-                          "Supplier": "A", "Size": "Standard"}])
-calibration = compute_calibration_residuals(model, X_test, y_test)
+model.check_quote(part, quote=14.20, annual_volume=5000)
+model.judge_what_if(part, {"Supplier": "B"})   # with its judgment
+model.explain(part).multiplicative_factors     # what each spec does to the price
+model.similar_purchases(part)                  # real purchases, from the training file
 
-[interval] = predict_interval(model, new_part, calibration, coverage=0.90)
-explanation = explain(model, new_part, background_X=X_train.sample(100))
+table, summary = model.find_overpriced("rfq.csv", price_column="Quote", id_column="PartNo")
 
-print(f"Predicted: {interval.prediction:.2f}")
-print(f"Likely range (90%): {interval.low:.2f}–{interval.high:.2f}")
-for feature, contribution in explanation.contributions.items():
-    print(f"  {feature}: {contribution:+.2f}")
+model.save("models/parts.model")
+model = p2predict.PriceModel.load("models/parts.model")
 ```
+
+`predict` and `predict_interval` take a dict, a list of dicts or a DataFrame, for plain numbers at any coverage. `.model` files are the same on every surface, and files saved by earlier versions
+load. A model file holds the prices it was checked against, a sample of up to 100
+parts' specs and how often each category appeared — enough to reconstruct much of
+a price list, so treat a shared model file the way you treat the spend data it
+came from.
+
+The building blocks (`auto_train`, `start_training`, `explain`, `predict_interval`, `what_if`, `load_model`) are still exported and work on fitted scikit-learn pipelines.
 
 See [`examples/python_api.py`](examples/python_api.py) for an end-to-end walkthrough.
 
@@ -260,7 +332,9 @@ Key points:
 - **Each interval row carries a `band`** — the price range it was calibrated on, or `null` for global width.
 - **Interactive mode is incompatible** with `--json` — errors cleanly instead of prompting.
 
-Train CLI JSON shape (`cv_scores`, `evaluation`, `feature_importances`, `model_path`, etc.) documented at the top of [`src/p2predict/json_output.py`](src/p2predict/json_output.py).
+- **`judgment`** comes with every `-p` prediction, `whatif_judgment` with `--whatif`, `quote` with `--quote` and `screening` with `--screen`.
+
+Train CLI JSON shape (`cv_scores`, `blend_weights`, `assessment`, `evaluation`, `feature_importances`, `model_path`, etc.) documented at the top of [`src/p2predict/json_output.py`](src/p2predict/json_output.py).
 
 ---
 
@@ -268,13 +342,13 @@ Train CLI JSON shape (`cv_scores`, `evaluation`, `feature_importances`, `model_p
 
 ### Benchmarking / prediction
 - Point predictions for single parts or entire CSVs
-- **Likely-range intervals** — conformal, calibrated on holdout. On larger datasets, **banded by predicted price** (Mondrian conformal): widths track where the model is good, and the 90% coverage holds within each band, not just overall. The guarantee assumes future rows resemble the holdout; time-ordered data usually does not, and coverage can fall short
+- **Likely-range intervals** — conformal, calibrated on parts the model had not seen. For the blend these are out-of-fold estimates of every part (cross-conformal), whose coverage is approximate rather than guaranteed. On larger datasets, **banded by predicted price** (Mondrian conformal): widths track where the model is good, and the 90% coverage holds within each band, not just overall. The guarantee assumes future rows resemble the holdout; time-ordered data usually does not, and coverage can fall short
 - **Per-prediction explanations** — exact SHAP (TreeExplainer / LinearExplainer). Additive decomposition `baseline + Σ contributions = prediction`, or multiplicative factors for log-target models
 - **What-if analysis** — base vs counterfactual with dollar/percent delta and per-feature SHAP decomposition. Composes with intervals
 - Robust to unseen categorical values at prediction time
 
 ### Model training
-- **Cross-validated model selection** across Ridge, Random Forest, XGBoost via `HalvingRandomSearchCV`
+- **[Two engines](#engines)**: a blend by default, or cross-validated selection across Ridge, Random Forest and XGBoost via `HalvingRandomSearchCV`
 - **Automatic log-target transform** for skewed positive targets (overridable with `--log-target`)
 - **Outlier handling** on target and features (Tukey IQR), four policies each
 - **Time-aware CV** via `--time-column`

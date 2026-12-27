@@ -65,11 +65,17 @@ FEATURE_MODERATE_MIN_PCT = 3.0  # ≥ this → directional
 
 # How many holdout points we need before a quality verdict means anything.
 MIN_HOLDOUT_FOR_JUDGMENT = 15   # below → "insufficient_data" verdict
+# A cross-checked model (every part priced by models that had not seen it) checks
+# five times as many parts as a held-out fifth, so the same count means a much
+# smaller catalogue. It needs more before a verdict.
+MIN_CROSS_CHECKED_FOR_JUDGMENT = 30
 HIGH_CONFIDENCE_MIN_N = 50      # at/above → "high" confidence; between → "limited"
 
 # Per-band: fewer than this many points → the band's median % error is too
 # noisy to act on, so we flag it rather than dress it up as a verdict.
 MIN_BAND_N = 5
+# "Benchmark with confidence" needs more than a handful of parts behind it.
+MIN_BAND_N_FOR_TRUST = 10
 
 # Per-PART interval trust, judged on the band width relative to the prediction
 # (full width / prediction). This is the model's confidence on THIS specific
@@ -311,6 +317,7 @@ def assess_model(
     n_holdout: int,
     *,
     bias: dict | None = None,
+    min_checked: int = MIN_HOLDOUT_FOR_JUDGMENT,
 ) -> dict:
     """Bias- AND confidence-aware overall verdict.
 
@@ -334,7 +341,9 @@ def assess_model(
     accuracy = {
         "Excellent": "excellent", "Good": "good", "Needs Improvement": "modest",
     }[label]
-    confidence = confidence_for(n_holdout)
+    confidence = (
+        "insufficient" if n_holdout < min_checked else confidence_for(n_holdout)
+    )
     if bias is not None:
         status = bias.get("status")
         # 'likely_immaterial' counts as even-handed: the best estimate says the
@@ -356,7 +365,7 @@ def assess_model(
     if confidence == "insufficient":
         verdict = "insufficient_data"
         headline = (
-            f"Only {n_holdout} part(s) were kept back to check this model — too "
+            f"Only {n_holdout} part(s) were available to check this model — too "
             "few to judge it reliably. Treat the numbers below as rough, and "
             "gather more price history before benchmarking against it."
         )
@@ -368,7 +377,7 @@ def assess_model(
             way = "low" if median_pct > 0 else "high"
             headline = (
                 f"This model looks like it reads about {abs(median_pct):.0f}% {way} "
-                f"on a typical part, but only {n_holdout} part(s) were kept back "
+                f"on a typical part, but only {n_holdout} part(s) were available "
                 "to check it — not enough to be sure either way. Use it to compare "
                 "options, and get a quote before you set an absolute target."
             )
@@ -377,7 +386,7 @@ def assess_model(
             # escaped notice, so say it. This is the whole reason the honest
             # 'unknown' beats the old gate's false confidence.
             headline = (
-                f"Only {n_holdout} part(s) were kept back to check this model — "
+                f"Only {n_holdout} part(s) were available to check this model — "
                 f"enough to rule out a systematic error bigger than about "
                 f"{abs(resolution):.0f}%, but not enough to prove it runs even. "
                 "Treat the number as indicative, and sanity-check it against a "
@@ -426,14 +435,14 @@ def assess_model(
     if verdict in ("trustworthy", "usable") and (bias or {}).get(
             "status") == "likely_immaterial" and bias.get("resolution_pct"):
         headline += (
-            f" Only {n_holdout} part(s) were kept back to check it, so an error "
+            f" Only {n_holdout} part(s) were available to check it, so an error "
             f"up to about {abs(bias['resolution_pct']):.0f}% could still be hiding "
             "— fine for comparing options and pricing single parts against the "
             "likely-range, but sanity-check a whole-basket target against a quote."
         )
     elif verdict in ("trustworthy", "usable") and confidence == "limited":
         headline += (
-            f" (Based on only {n_holdout} parts kept back for checking — treat as "
+            f" (Based on only {n_holdout} checked parts — treat as "
             "indicative.)"
         )
 
@@ -550,6 +559,20 @@ def residual_bias_p(y_test, y_pred) -> float:
     return float(ttest_1samp(resid, 0.0).pvalue)
 
 
+# The best a price band may be called under each overall verdict. "Benchmark with
+# confidence" about one price range of a model that can't be judged is a
+# contradiction, and an agent will quote the half it likes.
+_BAND_CAP = {
+    "trustworthy": "trust", "usable": "caution", "unknown": "caution",
+    "unreliable": "quote", "insufficient_data": "quote",
+}
+
+
+def _capped(reliability: str, verdict: str) -> str:
+    order = ("trust", "caution", "quote")
+    return max(reliability, _BAND_CAP[verdict], key=order.index)
+
+
 def build_quality_report(
     loaded: dict, importances=None, include_holdout=False, include_metrics=False
 ) -> dict:
@@ -577,15 +600,48 @@ def build_quality_report(
     n_holdout = metrics["n_test"]
     bias_p = residual_bias_p(y_test, y_pred)
     bias = bias_assessment(y_test, y_pred)
-    assessment = assess_model(metrics["r2"], bias_p, n_holdout, bias=bias)
+    method = loaded.get("check_method")
+    cross_checked = method == "cross_checked"
+    assessment = assess_model(
+        metrics["r2"], bias_p, n_holdout, bias=bias,
+        min_checked=(
+            MIN_CROSS_CHECKED_FOR_JUDGMENT if cross_checked else MIN_HOLDOUT_FOR_JUDGMENT
+        ),
+    )
+    verdict = assessment["verdict"]
+    if verdict == "trustworthy" and band_reliability(metrics["median_ape"]) != "trust":
+        # A high R² only says the model ranks parts well. A price that is usually
+        # a fifth off is no target, and each part's own range will say so.
+        verdict = assessment["verdict"] = "usable"
+        assessment["headline"] = (
+            "Even-handed (it doesn't run systematically high or low) and good at "
+            "ranking parts, but not precise on one. Use it to open a conversation "
+            "and compare options."
+        )
+    if method == "repeats_only" and verdict in ("trustworthy", "usable", "unknown"):
+        # Every row has the same specs, so the model was only ever checked on
+        # parts it had already been trained to price. That is not a check.
+        verdict = assessment["verdict"] = "insufficient_data"
+        assessment["headline"] = (
+            "Every part in this file has the same specs, so there was no way to "
+            "check the model on a part it had not already seen. Treat its numbers "
+            "as unchecked and add parts with different specs."
+        )
+    if verdict in ("trustworthy", "usable"):
+        # Even-handed on average is not precise on one part. Say both at once.
+        assessment["headline"] += (
+            f" On a single part it is typically off by {metrics['median_ape']:.0f}%."
+        )
 
     bands = error_by_price_band(y_test, y_pred)
     band_block = []
     calibration_note = None
     if bands:
         for label, med, n in zip(*bands):
-            reliability = band_reliability(med)
+            reliability = _capped(band_reliability(med), verdict)
             low_conf = n < MIN_BAND_N
+            if n < MIN_BAND_N_FOR_TRUST and reliability == "trust":
+                reliability = "caution"
             entry = {
                 "band": label,
                 "median_pct_error": round(med, 1),
@@ -602,7 +658,7 @@ def build_quality_report(
             band_block.append(entry)
     else:
         calibration_note = (
-            "Too few parts were kept back to break reliability down by price "
+            "Too few parts were checked to break reliability down by price "
             "range — no per-range read available."
         )
 
@@ -612,6 +668,8 @@ def build_quality_report(
         for name, value in importances:
             pct = abs(float(value)) / total * 100
             signal = feature_signal(pct)
+            if verdict == "insufficient_data" and signal == "strong":
+                signal = "moderate"
             fi_block.append({
                 "feature": name,
                 "importance_pct": round(pct, 1),
@@ -634,7 +692,27 @@ def build_quality_report(
         "typical_pct_error": round(metrics["median_ape"], 1),
         "parts_checked_against": n_holdout,
         "quality_label": assessment["quality_label"],
+        "how_it_was_checked": {
+            "cross_checked": "Every part was priced by models that had never seen "
+                             "its specs.",
+            "repeats_only": "Every part in this file has the same specs, so each "
+                            "was priced by models trained on its twins. The model "
+                            "was never checked on a part new to it.",
+        }.get(
+            method,
+            "A fifth of the parts were kept out of training and priced afterwards.",
+        ),
     }
+    if loaded.get("repeat_error_pct") is not None:
+        metrics_block["typical_pct_error_on_parts_already_bought"] = round(
+            loaded["repeat_error_pct"], 1
+        )
+        metrics_block["two_error_figures"] = (
+            f"{100 * loaded['repeat_share']:.0f}% of the rows repeat the specs of "
+            "another row. For a new part expect to be off by about "
+            f"{metrics['median_ape']:.0f}%; for specs you have bought before, by "
+            f"about {loaded['repeat_error_pct']:.0f}%."
+        )
     if include_metrics:
         provenance["algorithm"] = loaded.get("model_name")
         provenance["log_target"] = loaded.get("log_target")

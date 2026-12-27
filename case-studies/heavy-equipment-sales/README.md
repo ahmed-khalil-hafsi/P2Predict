@@ -99,6 +99,9 @@ That's the number you take into a lot walkthrough: *this cab is carrying nearly 
 
 ## Part 2: Under the Hood
 
+> **Engine note.** Every number in this case study was produced by the engine that was the default up to v1.4 (one algorithm chosen by cross-validation, checked on a fifth of the rows). From v1.5 the default is the [blend](../../TECHNICAL.md#engines), which is usually more accurate but reports accuracy differently, so the commands below pass `--engine search` to reproduce exactly what is written here. Drop that flag to see what the current default does.
+
+
 For the technical team, here is how P2Predict processes the data, builds the model, and generates the outputs above.
 
 ### Data
@@ -162,6 +165,7 @@ python case-studies/heavy-equipment-sales/prepare_data.py
 
 # 3. Train the model (XGBoost wins on this data volume). Model lands in ./models/
 p2predict-train \
+  --engine search \
   -i case-studies/heavy-equipment-sales/data/bulldozers_training.csv \
   -t sale_price_usd \
   -tf "age_at_sale,sale_year,product_group,product_size,enclosure,state" \
@@ -182,6 +186,7 @@ The Blue Book data is openly redistributable, so we committed a 5,000-row sample
 
 ```bash
 p2predict-train \
+  --engine search \
   -i case-studies/heavy-equipment-sales/data-sample/bulldozers_sample.csv \
   -t sale_price_usd \
   -tf "age_at_sale,sale_year,product_group,product_size,enclosure,state" \

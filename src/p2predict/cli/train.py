@@ -20,14 +20,14 @@ import click
 import pandas as pd
 import questionary
 from rich.console import Console
+from rich.panel import Panel
 from rich.prompt import Prompt
 
 from p2predict import plotting
 from p2predict.cmdline_io import print_feature_stats, print_feature_weights, print_logo
-from p2predict.hpo_training import hyper_parameter_tuning
 from p2predict.json_output import JSON_SCHEMA_VERSION, emit, emit_error
-from p2predict.model_evals import evaluate_model
-from p2predict.intervals import compute_calibration_residuals
+from p2predict.engine import ENGINES, fit_price_model, spec_limit
+from p2predict.model_evals import evaluate_estimates
 from p2predict.outliers import (
     POLICIES as OUTLIER_POLICIES,
     apply_feature_outlier_policy,
@@ -41,15 +41,10 @@ from p2predict.feature_selection import (
     find_no_variation_features,
     get_most_predictable_features,
 )
-from p2predict.prepare_data import prepare_data
-from p2predict.trained_model_io import SaveModel, Serialize_Trained_Model, load_csv_file
-from p2predict.training import (
-    ALGORITHMS,
-    auto_train,
-    extract_feature_importances,
-    resolve_log_target,
-    start_training,
-)
+from p2predict.prepare_data import Get_Column_Types
+from p2predict.quality import bias_assessment, build_quality_report, r2_quality_label
+from p2predict.trained_model_io import SaveModel, load_csv_file
+from p2predict.training import ALGORITHMS
 from p2predict.ui_console import print_dataframe
 
 if spinner is not None:
@@ -62,6 +57,12 @@ TIME_SERIES_INTERVAL_WARNING = (
     "coverage well below the stated level. Check coverage on a later period "
     "before relying on the ranges."
 )
+
+
+_MEMBER_NAMES = {
+    "log_linear": "price formula", "extra_trees": "averaged trees",
+    "xgboost": "boosted trees",
+}
 
 
 def _abort(json_mode: bool, console, code: str, message: str) -> None:
@@ -115,6 +116,14 @@ def _feature_outlier_summary_block(summary: dict) -> dict:
               help="Enable Expert Mode for more control over the training process.")
 @click.option("-a", "--algorithm", type=click.Choice(list(ALGORITHMS)),
               help="ML algorithm for expert mode.")
+@click.option("--engine", type=click.Choice([e for e in ENGINES if e not in ALGORITHMS]),
+              default="auto", show_default=True,
+              help="Auto mode only. 'blend' combines a formula model with two tree "
+                   "models and checks itself on every part. 'search' picks one "
+                   "algorithm and checks it on a fifth of the parts (the "
+                   "original engine). 'auto' uses the blend unless there is a "
+                   "--time-column, a price at or below zero, --log-target off, or a "
+                   "very small or very large file.")
 @click.option("-v", "--verbose", is_flag=True, default=None,
               help="Enable verbose output.")
 @click.option("-c", "--interactive", is_flag=True, default=None,
@@ -123,12 +132,10 @@ def _feature_outlier_summary_block(summary: dict) -> dict:
               help='Comma-separated list of features (e.g., "Weight,Size,Color").')
 @click.option("-b", "--budget", type=click.Choice(["fast", "thorough"]), default="fast",
               help="HPO search budget. 'fast' = small search, 'thorough' = wider search (slower).")
-@click.option("--max-features", "max_features", type=click.IntRange(min=2), default=6,
-              show_default=True,
-              help="Auto mode only: cap on how many top-ranked features auto-selection keeps. "
-                   "Default 6 preserves prior behaviour. Pass a higher number (or use -tf to pick "
-                   "features explicitly) when ranking suggests more columns are predictive. "
-                   "Ignored in expert mode (the user selects features interactively or via -tf).")
+@click.option("--max-features", "max_features", type=click.IntRange(min=2), default=None,
+              help="Auto mode only: how many specs automatic selection keeps at most. "
+                   "By default 10 for the blend and 6 for the search. Pass -tf to "
+                   "pick them yourself. Ignored in expert mode.")
 @click.option("--allow-leaky-features", is_flag=True, default=False,
               help="Train on a -tf column even though it looks like target leakage "
                    "(a near-duplicate of the price, e.g. the price at another "
@@ -168,7 +175,7 @@ def _feature_outlier_summary_block(summary: dict) -> dict:
               help="Emit machine-readable JSON to stdout instead of "
                    "Rich-formatted output. Useful for agents and scripts. "
                    "See p2predict.json_output for the schema.")
-def train(input, target, expert, algorithm, verbose, interactive, training_features,
+def train(input, target, expert, algorithm, engine, verbose, interactive, training_features,
           budget, max_features, allow_leaky_features, tune, outliers, feature_outliers, time_column,
           log_target_mode, report, json_mode):
 
@@ -407,7 +414,11 @@ def train(input, target, expert, algorithm, verbose, interactive, training_featu
     # auto-selection never picks a leakage, ID-like or single-value column.
     try:
         choice = choose_training_features(
-            feature_data, target, requested, max_features=max_features,
+            feature_data, target, requested,
+            max_features=max_features or spec_limit(
+                data[target], engine=engine, time_aware=time_column is not None,
+                log_target_mode=log_target_mode,
+            ),
             allow_leaky=allow_leaky, auto_exclude=auto_exclude,
         )
     except FeatureChoiceError as e:
@@ -443,27 +454,11 @@ def train(input, target, expert, algorithm, verbose, interactive, training_featu
     training_data = (
         uncapped_data.loc[data.index, data.columns] if winsorize_features else data
     )
-    X_train, X_test, y_train, y_test, numerical_cols, categorical_cols = prepare_data(
-        training_data, selected_columns, target_column, time_column=time_column
-    )
-    time_aware = time_column is not None
-
-    # Resolve --log-target up front so the same decision flows into auto,
-    # expert, and the late-arriving expert+interactive tuning branch. The
-    # 'on' safety check (y_train > 0) runs here rather than inside
-    # resolve_log_target() so the CLI surfaces a friendly --json abort.
-    if log_target_mode == "on":
-        try:
-            y_arr = y_train.to_numpy(dtype=float)
-        except Exception:
-            y_arr = None
-        if y_arr is None or y_arr.size == 0 or (y_arr <= 0).any():
-            _abort(json_mode, console, "log_target_non_positive",
-                   "--log-target on requires all training targets to be strictly "
-                   "positive; found non-positive values in y_train.")
-    log_target_override, log_target_decision = resolve_log_target(
-        y_train, mode=log_target_mode
-    )
+    if log_target_mode == "on" and not (
+        pd.to_numeric(training_data[target], errors="coerce") > 0
+    ).all():
+        _abort(json_mode, console, "log_target_non_positive",
+               "--log-target on requires every price to be above zero.")
 
     if expert and interactive:
         if questionary.confirm("Plot histograms of the selected features?").ask():
@@ -474,78 +469,59 @@ def train(input, target, expert, algorithm, verbose, interactive, training_featu
     if expert and not json_mode:
         console.print("Numerical feature analysis:", style="bold white")
         print("")
-        print_feature_stats(data[list(numerical_cols)])
+        print_feature_stats(data[list(Get_Column_Types(data[selected_columns])[0])])
         print("")
 
-    scores: dict = {}
     if expert:
         if tune is None and interactive:
             tune = questionary.confirm(
                 "Run hyperparameter tuning (slower, usually higher accuracy)?"
             ).ask()
         tune = bool(tune)
+        engine = algorithm
 
-        if not json_mode:
-            inner_spinner = Halo(
-                text=f"Training {algorithm} (tune={tune}, budget={budget})...", spinner="pong"
+    def fit(tune):
+        try:
+            return fit_price_model(
+                training_data, selected_columns, target_column, engine=engine,
+                tune=tune, budget=budget, log_target_mode=log_target_mode,
+                time_column=time_column, winsorize_features=winsorize_features,
+                source_csv=os.path.abspath(input),
             )
-            inner_spinner.start()
+        except ValueError as e:
+            _abort(json_mode, console, "training_failed", str(e))
+
+    spinner = None
+    if not json_mode:
+        spinner = Halo(text=f"Training ({engine}, budget={budget})...", spinner="pong")
+        spinner.start()
+    fitted = fit(tune if expert else None)
+    if spinner is not None:
+        spinner.stop()
+        if expert:
+            print_feature_weights(fitted.importances or [])
+        elif fitted.algorithm == "blend":
+            console.print("Built a blend: " + ", ".join(
+                f"{_MEMBER_NAMES[name]} {weight:.0%}" for name, weight in fitted.scores.items()
+            ))
         else:
-            inner_spinner = None
-
-        model, feature_weights, log_target = start_training(
-            X_train, y_train, numerical_cols, categorical_cols, algorithm,
-            budget=budget, tune=tune, time_aware=time_aware,
-            log_target=log_target_override, winsorize_features=winsorize_features,
-        )
-        if inner_spinner is not None:
-            inner_spinner.stop()
-            print_feature_weights(feature_weights)
-            print("")
-            if log_target:
-                console.print(
-                    "Note: log-target transform applied (target is positive and skewed).",
-                    style="italic",
-                )
-    else:
-        if not json_mode:
-            inner_spinner = Halo(
-                text=f"Auto-mode model selection (budget={budget})...", spinner="pong"
-            )
-            inner_spinner.start()
-        else:
-            inner_spinner = None
-
-        model, algorithm, scores, log_target = auto_train(
-            X_train, y_train, numerical_cols, categorical_cols,
-            budget=budget, time_aware=time_aware,
-            log_target=log_target_override, winsorize_features=winsorize_features,
-        )
-        if inner_spinner is not None:
-            inner_spinner.stop()
-            console.print(f"Selected best algorithm: [bold]{algorithm}[/bold]")
-            for algo, score in scores.items():
-                console.print(f"  {algo}: CV R² = {round(score, 3)}")
-            if log_target:
-                console.print(
-                    "Note: log-target transform applied (target is positive and skewed).",
-                    style="italic",
-                )
-
-    if inner_spinner is not None:
-        inner_spinner.succeed("Training finished.")
+            console.print(f"Selected best algorithm: [bold]{fitted.algorithm}[/bold]")
+            for name, score in fitted.scores.items():
+                console.print(f"  {name}: CV R² = {round(score, 3)}")
+        spinner.succeed("Training finished.")
         print("")
 
-    mae, r2, p_value, rmse = evaluate_model(X_test, y_test, model)
+    mae, r2, p_value, rmse = evaluate_estimates(
+        fitted.checked_actual, fitted.checked_estimate
+    )
 
     # Quality label, computed once and used in both the Rich and JSON paths.
     # Shared with the MCP layer via p2predict.quality (single source of truth).
-    from p2predict.quality import bias_assessment, r2_quality_label
     quality_label = r2_quality_label(r2)
     # Same gate the MCP verdict uses, so the two surfaces can't drift.
-    # Scored on the model evaluate_model just measured -- i.e. before any
-    # tuning below -- so it is consistent with the R2/MAE printed beside it.
-    bias = bias_assessment(y_test, model.predict(X_test))
+    # Scored before any tuning below, so it is consistent with the R2/MAE
+    # printed beside it.
+    bias = bias_assessment(fitted.checked_actual, fitted.checked_estimate)
 
     if not json_mode:
         if expert:
@@ -581,7 +557,7 @@ def train(input, target, expert, algorithm, verbose, interactive, training_featu
                 )
             elif bias["status"] == "unresolved" and bias["resolution_pct"] is not None:
                 console.print(
-                    f"Too few parts held back to rule out a systematic error "
+                    f"Too few parts were checked to rule out a systematic error "
                     f"smaller than ±{bias['resolution_pct']:.0f}% — treat single-part "
                     "numbers as indicative.",
                     style="italic yellow",
@@ -606,65 +582,33 @@ def train(input, target, expert, algorithm, verbose, interactive, training_featu
         ).ask():
             tune_spinner = Halo("Tuning...", spinner="pong")
             tune_spinner.start()
-            tuned_model, tuned_score, log_target = hyper_parameter_tuning(
-                X_train=X_train,
-                y_train=y_train,
-                numerical_cols=numerical_cols,
-                categorical_cols=categorical_cols,
-                algorithm=algorithm,
-                budget=budget,
-                time_aware=time_aware,
-                log_target=log_target_override,
-                winsorize_features=winsorize_features,
-            )
+            tuned = fit(True)
             tune_spinner.stop()
-            mae_t, r2_t, _, rmse_t = evaluate_model(X_test, y_test, tuned_model)
+            mae_t, r2_t, _, _ = evaluate_estimates(
+                tuned.checked_actual, tuned.checked_estimate
+            )
             console.print(
                 f"Tuned R²={round(r2_t, 3)} (was {round(r2, 3)}), "
                 f"MAE={round(mae_t, 2)} (was {round(mae, 2)})"
             )
             if r2_t > r2:
                 console.print("Keeping tuned model.", style="bold green")
-                model = tuned_model
-                r2 = r2_t
+                fitted, mae, r2 = tuned, mae_t, r2_t
             else:
                 console.print("Tuned model did not improve; keeping original.", style="italic")
             print("")
 
-    # Background sample for SHAP's LinearExplainer + conformal calibration
-    # for likely-range intervals are persisted alongside the model.
-    background_n = min(100, len(X_train))
-    background_sample = (
-        X_train.sample(n=background_n, random_state=0).reset_index(drop=True)
-        if background_n > 0
-        else None
-    )
-    calibration = compute_calibration_residuals(model, X_test, y_test)
-    from p2predict.domain import numeric_domain_from_frame
-
-    model_metadata = Serialize_Trained_Model(
-        algorithm,
-        selected_columns,
-        target_column,
-        model,
-        r2,
-        log_target=log_target,
-        background_sample=background_sample,
-        calibration=calibration,
-        feature_domain=numeric_domain_from_frame(X_train),
-    )
-
-    # Feature importances. Extracted once, reused for both the PDF report
-    # and the JSON payload. Don't fail the train CLI if extraction misbehaves
-    # — surface it as missing instead.
-    try:
-        importances = extract_feature_importances(model, X_train)
-        importances_block = [
-            {"feature": k, "importance": float(v)} for k, v in importances
-        ]
-    except Exception:
-        importances = None
-        importances_block = []
+    algorithm = fitted.algorithm
+    model_metadata = fitted.metadata()
+    quality = build_quality_report(model_metadata, fitted.importances)
+    importances_block = [
+        {"feature": k, "importance": float(v)} for k, v in fitted.importances or []
+    ]
+    if not json_mode:
+        console.print(Panel(quality["assessment"]["headline"], title="Can you trust it?"))
+        if "two_error_figures" in quality["metrics"]:
+            console.print(quality["metrics"]["two_error_figures"], style="italic")
+        print("")
 
     saved_model_path: str | None = None
     if interactive:
@@ -682,16 +626,15 @@ def train(input, target, expert, algorithm, verbose, interactive, training_featu
 
     report_path: str | None = None
     if report:
-        y_pred_test = model.predict(X_test)
         plotting.plot_results_pdf(
-            y_test,
-            y_pred_test,
+            fitted.checked_actual,
+            fitted.checked_estimate,
             report,
             target_name=target,
             model_name=algorithm,
-            n_train=len(X_train),
+            n_train=fitted.n_trained,
             training_date=datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-            feature_importances=importances,
+            feature_importances=fitted.importances,
         )
         report_path = report
         if not json_mode:
@@ -723,9 +666,11 @@ def train(input, target, expert, algorithm, verbose, interactive, training_featu
         "features_selected": list(selected_columns),
         "excluded_features": list(choice.excluded),
         "algorithm_selected": algorithm,
-        "log_target": bool(log_target),
-        "log_target_decision": log_target_decision,
-        "cv_scores": {k: float(v) for k, v in scores.items()} if scores else {},
+        "log_target": fitted.log_target,
+        "log_target_decision": fitted.log_target_decision,
+        "cv_scores": {} if algorithm == "blend" else fitted.scores,
+        "blend_weights": fitted.scores if algorithm == "blend" else {},
+        "assessment": quality["assessment"],
         "feature_importances": importances_block,
         "evaluation": {
             "r2": float(r2),

@@ -7,6 +7,10 @@ from sklearn.pipeline import Pipeline
 
 from p2predict.preprocessing import build_preprocessor
 
+# How many specs automatic selection keeps at most, unless the caller knows
+# better (see ``engine.spec_limit``).
+DEFAULT_MAX_FEATURES = 6
+
 
 def find_high_variation_features(df):
     high_variation = []
@@ -203,7 +207,7 @@ class FeatureChoice:
 
 
 def choose_training_features(
-    data, target_column, requested=None, *, max_features=6,
+    data, target_column, requested=None, *, max_features=DEFAULT_MAX_FEATURES,
     allow_leaky=False, auto_exclude=True,
 ):
     """Decide which columns to train on. Shared by every training path.

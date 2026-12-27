@@ -373,7 +373,7 @@ In Excel: **File → Save As → CSV**. Aim for at least a few hundred rows. Now
 >
 > *"What happens to the price if we switch to Supplier B?"*
 >
-> *"Benchmark these 200 RFQ line items against the model."*
+> *"Which of the prices in rfq.csv should I call about?"*
 
 Claude will look at your data, tell you in plain language what it found, and ask before training. You don't need to know which algorithm it picked — ask *"how much should I trust this?"* and it will tell you honestly where the model is reliable and where it isn't.
 
@@ -383,14 +383,19 @@ Claude will look at your data, tell you in plain language what it found, and ask
 
 Claude picks the right tool for your question automatically. You never call these by name.
 
+Every answer about a part comes with a judgment worked out by P2Predict itself: what the number is good for, the sentence to tell you, the next step, and what must not be claimed. That is why a smaller or local model works too: it only has to pass the judgment on.
+
 | Tool | What it does |
 |---|---|
 | `list_models` | Discover trained models |
 | `get_model_info` | Features, types, categories, calibration status |
+| `check_quote` | Is this supplier's price fair? How unusual it is, and what to ask them |
+| `find_overpriced` | Which prices in an RFQ or price list deserve a call |
+| `find_similar_purchases` | What you really paid for parts like this one |
 | `get_model_quality` | Trust verdict: is the model reliable, where, and by how much |
 | `predict` | Point estimate for a single part |
 | `predict_batch` | Predict multiple parts in one call |
-| `predict_from_csv` | Batch-predict a CSV file |
+| `predict_from_csv` | Price a CSV file, and save the result to a new one |
 | `predict_interval` | The likely range (e.g. 9-in-10 coverage) |
 | `explain` | Per-feature attribution — what drives this price |
 | `what_if` | What changes if I switch supplier / material / spec? |

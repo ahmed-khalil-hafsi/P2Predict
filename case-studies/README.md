@@ -44,6 +44,10 @@ The pattern is deliberate: anyone reading the case study's `README.md` should be
 
 Each case study's `fetch_data.py` writes its raw data to a `data/` subdirectory inside that case study, which is git-ignored.
 
+## The engine the published numbers were produced with
+
+Every figure in these case studies was produced with the engine that was the default up to v1.4: one algorithm chosen by cross-validation, checked on a fifth of the rows. From v1.5 the default is a [blend](../TECHNICAL.md#engines) that trains on every row and checks itself on every row, so the reproduction commands pass `--engine search` to match what is published. Re-running without that flag gives different, usually better numbers, measured in [`../research/blend_engine.md`](../research/blend_engine.md); re-running these studies on the blend is a job of its own, because each one's prose argues from its algorithm choice.
+
 ## Adding a new case study
 
 Copy any case study folder, rename it, replace the source-specific code, and add a row to the table at the top of this README. New case studies should target an audience the existing three don't reach.

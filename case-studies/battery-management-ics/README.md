@@ -88,6 +88,9 @@ Whether the Microchip part perfectly fits your board is an engineering question,
 
 ## Part 2: Under the Hood
 
+> **Engine note.** Every number in this case study was produced by the engine that was the default up to v1.4 (one algorithm chosen by cross-validation, checked on a fifth of the rows). From v1.5 the default is the [blend](../../TECHNICAL.md#engines), which is usually more accurate but reports accuracy differently, so the commands below pass `--engine search` to reproduce exactly what is written here. Drop that flag to see what the current default does.
+
+
 For the technical team, here is exactly how P2Predict processes the data, builds the model, and generates the outputs above.
 
 ### Data
@@ -155,6 +158,7 @@ python prepare_data.py
 
 # 4. Train the model (Note we use 'warn' for outliers to preserve row count)
 p2predict-train \
+  --engine search \
   -i data/bmics_clean.csv \
   -t unit_price_at_1_usd \
   -tf "manufacturer,Battery Chemistry,Interface,max_cells_supported,op_temp_min_C,op_temp_max_C,package_pins,is_multi_cell" \
@@ -176,6 +180,7 @@ If you just want to test the workflow without an API account, we included a scru
 ```bash
 cd case-studies/battery-management-ics
 p2predict-train \
+  --engine search \
   -i data-sample/bmics_sample.csv \
   -t unit_price_at_1_usd \
   -tf "manufacturer,Battery Chemistry,Interface,max_cells_supported,op_temp_min_C,op_temp_max_C,package_pins,is_multi_cell" \

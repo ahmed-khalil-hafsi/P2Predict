@@ -90,3 +90,50 @@ def csv_path_clean(tmp_path, synthetic_parts):
     p = tmp_path / "clean.csv"
     synthetic_parts.to_csv(p, index=False)
     return str(p)
+
+
+def make_priced_parts(n=160, seed=3):
+    """Prices that multiply, as real ones do: size, a regional premium, a
+    supplier premium and 8% noise."""
+    rng = np.random.default_rng(seed)
+    df = pd.DataFrame({
+        "Weight": rng.lognormal(2, 0.8, n).round(2),
+        "Region": rng.choice(["EU", "CN"], n),
+        "Supplier": rng.choice(["A", "B", "C"], n),
+    })
+    df["Price"] = (
+        2 * df["Weight"] ** 0.7
+        * df["Region"].map({"EU": 1.3, "CN": 1.0})
+        * df["Supplier"].map({"A": 1.0, "B": 1.2, "C": 1.5})
+        * np.exp(rng.normal(0, 0.08, n))
+    )
+    return df
+
+
+@pytest.fixture(scope="session")
+def _blend_model():
+    import p2predict
+
+    return p2predict.train(
+        make_priced_parts(), "Price", ["Weight", "Region", "Supplier"], algorithm="blend"
+    )
+
+
+@pytest.fixture
+def blend_parts():
+    return make_priced_parts()
+
+
+@pytest.fixture
+def blend_model(_blend_model):
+    """A fresh wrapper, so a test can change its data without touching others."""
+    import p2predict
+
+    return p2predict.PriceModel(dict(_blend_model.data))
+
+
+@pytest.fixture
+def blend_file(tmp_path, _blend_model):
+    path = tmp_path / "blend_Price.model"
+    _blend_model.save(path)
+    return str(path)

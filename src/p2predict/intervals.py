@@ -145,13 +145,19 @@ def compute_calibration_residuals(model, X_test, y_test) -> dict:
     ``in_log_space`` flag tells the predict-time code to inverse-transform
     them multiplicatively.
     """
-    y_test = np.asarray(y_test, dtype=float)
-    is_log_target = isinstance(model, TransformedTargetRegressor)
-
     # We need the model's prediction in the user's target units regardless;
     # for log-target models we then take the log of both sides to get
     # log-space residuals.
-    preds = np.asarray(model.predict(X_test), dtype=float)
+    return calibration_from_estimates(
+        y_test, model.predict(X_test), isinstance(model, TransformedTargetRegressor)
+    )
+
+
+def calibration_from_estimates(y_true, estimates, is_log_target) -> dict:
+    """The same dict from prices and the estimates made for them by a model
+    that had not seen those parts, held out or cross-checked."""
+    y_test = np.asarray(y_true, dtype=float)
+    preds = np.asarray(estimates, dtype=float)
 
     if is_log_target:
         # Guard against numerical zero/negative preds (shouldn't happen if

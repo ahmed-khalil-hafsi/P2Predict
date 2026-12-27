@@ -4,7 +4,11 @@ from sklearn.metrics import mean_absolute_error, r2_score
 
 
 def evaluate_model(X_test, y_test, model):
-    predictions = model.predict(X_test)
+    return evaluate_estimates(y_test, model.predict(X_test))
+
+
+def evaluate_estimates(y_test, predictions):
+    """``(mae, r2, bias p-value, rmse)`` of estimates already made."""
     mae = mean_absolute_error(y_test, predictions)
     r2 = r2_score(y_test, predictions)
 

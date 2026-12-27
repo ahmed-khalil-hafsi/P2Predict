@@ -41,19 +41,14 @@ class ModelInfo:
     has_calibration: bool
     calibration_size: int | None
     has_background: bool
+    # One sentence on how far to trust it, or None if it was never measured.
+    trust: str | None = None
 
     def _say_to_user(self) -> str:
-        """One plain sentence to quote at discovery — no algorithm/R²/log-target.
-
-        Deliberately makes NO trust claim: discovery has no holdout to judge on,
-        so it points the agent at get_model_quality instead of implying a verdict.
-        """
-        n = len(self.features)
+        """One plain sentence to quote at discovery, with no statistics in it."""
         specs = ", ".join(self.features) if self.features else "its specs"
-        return (
-            f"Estimates '{self.target}' from {n} spec(s) ({specs}). "
-            "I haven't trust-checked this model yet — ask me to run a quality "
-            "check before you benchmark a number against it."
+        return f"Estimates '{self.target}' from {specs}. " + (
+            self.trust or "It was never checked, so treat its numbers as indicative."
         )
 
     def to_dict(self, include_internal: bool = False) -> dict:
@@ -97,6 +92,13 @@ def _model_info_from_loaded(model_id: str, path: str, loaded: dict) -> ModelInfo
     has_cal = bool(calibration and calibration.get("residuals"))
     cal_size = calibration.get("n_calibration") if has_cal else None
 
+    from p2predict.quality import build_quality_report
+
+    try:
+        trust = build_quality_report(loaded)["assessment"]["headline"]
+    except Exception:
+        trust = None
+
     return ModelInfo(
         model_id=model_id,
         path=path,
@@ -112,6 +114,7 @@ def _model_info_from_loaded(model_id: str, path: str, loaded: dict) -> ModelInfo
         has_calibration=has_cal,
         calibration_size=cal_size,
         has_background=loaded.get("background_sample") is not None,
+        trust=trust,
     )
 
 

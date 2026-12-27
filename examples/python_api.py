@@ -1,112 +1,58 @@
-"""End-to-end demonstration of the P2Predict Python API.
+"""The P2Predict Python API from start to finish.
 
-This is the surface an agent (or an embedded application) calls when it
-wants to ask "what should this part cost?" without shelling out to the
-CLI. Every function shown here has axiomatic tests in tests/test_*.py
-that lock in the property it promises.
-
-Run with::
-
-    pip install -e .
-    python examples/python_api.py
+    pip install p2predict
+    python examples/python_api.py        (from the repository root)
 """
 from __future__ import annotations
 
-import pandas as pd
+import tempfile
+from pathlib import Path
 
 import p2predict
-from p2predict import (
-    auto_train,
-    explain,
-    load_model,
-    predict_interval,
-    save_model,
-    Serialize_Trained_Model,
-    what_if,
-)
-from p2predict.intervals import compute_calibration_residuals
-from p2predict.model_evals import evaluate_model
-from p2predict.prepare_data import prepare_data
 
 
 def main() -> None:
     print(f"P2Predict {p2predict.__version__}\n")
 
-    # 1. Load training data. Any CSV with technical features + a price column.
-    data = pd.read_csv("examples/example.csv")
-    # The example dataset has a zero-variance column we don't want to train on.
-    data = data.drop(columns=["Supplier"])
-    features = ["Weight", "Region", "CPN", "Size"]
+    # 1. Train on past purchases: a CSV path or a DataFrame. P2Predict picks the
+    #    specs and leaves out part numbers, dates and near-copies of the price.
+    model = p2predict.train("examples/example.csv", target="Price")
+    print("Specs used:", ", ".join(model.features))
 
-    # 2. Split, train. auto_train runs CV-based model selection across
-    #    Ridge / RandomForest / XGBoost via HalvingRandomSearchCV.
-    X_train, X_test, y_train, y_test, num, cat = prepare_data(data, features, "Price")
-    model, algorithm, scores, log_target = auto_train(
-        X_train, y_train, num, cat, budget="fast"
-    )
-    mae, r2, _, rmse = evaluate_model(X_test, y_test, model)
-    print(f"Selected: {algorithm}  R²={r2:.3f}  MAE={mae:.2f}  RMSE={rmse:.2f}")
-    print(f"All candidates: {dict((k, round(v, 3)) for k, v in scores.items())}\n")
+    # 2. How far can you trust it? Every part was priced by models that had never
+    #    seen its specs.
+    print("Trust:", model.quality()["assessment"]["headline"], "\n")
 
-    # 3. Compute conformal calibration on the test residuals so likely-range
-    #    intervals are available at inference time.
-    calibration = compute_calibration_residuals(model, X_test, y_test)
+    # 3. What should this part cost, and what is that number good for?
+    part = {"Weight": 15, "Region": "EU", "Size": "Standard"}
+    answer = model.estimate(part)
+    print(f"Estimate {answer['estimate']:.2f}, "
+          f"likely {answer['low']:.2f} to {answer['high']:.2f}")
+    print(answer["judgment"]["decision"], "->", answer["judgment"]["say_to_user"], "\n")
 
-    # 4. Persist with full metadata. Background sample (for SHAP's
-    #    LinearExplainer on linear models) and calibration both ride along.
-    background = X_train.sample(n=min(100, len(X_train)), random_state=0)
-    metadata = Serialize_Trained_Model(
-        algorithm, features, "Price", model, r2,
-        log_target=log_target,
-        background_sample=background,
-        calibration=calibration,
-    )
-    save_model(metadata, "/tmp/demo.model")
+    # 4. Is this quote fair? Measured against the model's own misses.
+    quote = model.check_quote(part, quote=1.5 * answer["estimate"], annual_volume=20_000)
+    print(quote["position"], "->", quote["judgment"]["say_to_user"], "\n")
 
-    # 5. Reload and inference. This is what an agent does mid-conversation.
-    loaded = load_model("/tmp/demo.model")
-    trained = loaded["model"]
-    new_part = pd.DataFrame([{
-        "Weight": 15, "Region": "EU", "CPN": "CP15-EXAMPLE", "Size": "Standard",
-    }])
-    point_estimate = float(trained.predict(new_part)[0])
-    print(f"Predicted price: {point_estimate:.2f}")
+    # 5. What drives the price, and what would a change do?
+    for spec, factor in model.explain(part).multiplicative_factors.items():
+        print(f"  {spec}: {100 * (factor - 1):+.0f}%")
+    change = model.what_if(part, {"Region": "CN"})
+    print(f"Buying it in CN instead: {change.delta:+.2f} a part ({change.delta_pct:+.0f}%)")
+    print("But:", model.judge_what_if(part, {"Region": "CN"})["judgment"]["say_to_user"], "\n")
 
-    # 6. Likely range. Coverage holds on average when new parts are
-    #    exchangeable with the holdout — see p2predict/intervals.py.
-    [interval] = predict_interval(trained, new_part, loaded["calibration"], coverage=0.90)
-    print(f"Likely range (90%): {interval.low:.2f} – {interval.high:.2f}")
-    print("→ Quotes outside this range are unusual and worth questioning.\n")
+    # 6. Which prices in a file deserve a call?
+    table, summary = model.find_overpriced("examples/example.csv", price_column="Price",
+                                           id_column="CPN")
+    print(summary["judgment"]["say_to_user"])
+    print(table[["id", "paid", "estimate", "over_pct", "position"]].head(3).to_string(index=False))
 
-    # 7. Per-feature SHAP attribution. Exact (TreeExplainer for trees,
-    #    LinearExplainer for linear models; never KernelExplainer). Local
-    #    accuracy axiom (baseline + sum(contribs) == prediction) holds.
-    explanation = explain(trained, new_part, background_X=loaded["background_sample"])
-    print("Per-feature attribution (SHAP):")
-    print(f"  Baseline: {explanation.baseline:+.2f}")
-    for feature, contribution in sorted(
-        explanation.contributions.items(), key=lambda kv: abs(kv[1]), reverse=True
-    ):
-        print(f"  {feature:<10} {contribution:+.2f}")
-    print(f"  Prediction (should ≈ sum above): {explanation.prediction:+.2f}\n")
-
-    # 8. What-if counterfactual: change Region from EU to CN and see the
-    #    impact on price + how the change attributes back to features.
-    feature_types = {"Weight": "Numerical", "Region": "Categorical",
-                     "CPN": "Categorical", "Size": "Categorical"}
-    comparison = what_if(
-        trained, new_part, {"Region": "CN"}, feature_types,
-        background_X=loaded["background_sample"],
-        calibration=loaded["calibration"],
-        coverage=0.90,
-    )
-    print(f"What-if: change Region EU → CN")
-    print(f"  Base price:           {comparison.base_prediction:.2f}")
-    print(f"  Counterfactual:       {comparison.counterfactual_prediction:.2f}")
-    print(f"  Delta:                {comparison.delta:+.2f} ({comparison.delta_pct:+.1f}%)")
-    print(f"  Likely range shifts from "
-          f"[{comparison.base_interval.low:.2f}, {comparison.base_interval.high:.2f}] to "
-          f"[{comparison.cf_interval.low:.2f}, {comparison.cf_interval.high:.2f}]")
+    # 7. Save it and load it again.
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "parts.model"
+        model.save(path)
+        again = p2predict.PriceModel.load(path)
+        assert again.estimate(part) == answer
 
 
 if __name__ == "__main__":
