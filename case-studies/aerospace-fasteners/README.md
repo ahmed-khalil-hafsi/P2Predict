@@ -119,21 +119,21 @@ You can reproduce this exact analysis from the command line using public data.
 #    from the FLIS Electronic Reading Room (Free, no login required).
 #    Save them in ~/Downloads.
 
-cd case-studies/aerospace-fasteners
+# Run everything from the repository root
 
 # 2. Extract and filter for FSC 5306 (Streaming extraction, disk-safe)
-python fetch_data.py --src-dir ~/Downloads
+python case-studies/aerospace-fasteners/fetch_data.py --src-dir ~/Downloads
 
 # 3. Pivot characteristics, normalize pricing, and clean the dataset
-python prepare_data.py
+python case-studies/aerospace-fasteners/prepare_data.py
 
 # 4. Measure the noise floor BEFORE training
-python diagnose_noise.py
+python case-studies/aerospace-fasteners/diagnose_noise.py
 
 # 5. Train the model (Log-target on due to massive price skew)
 p2predict-train \
   --engine search \
-  -i data/bolts_clean.csv \
+  -i case-studies/aerospace-fasteners/data/bolts_clean.csv \
   -t unit_price_each_usd \
   -tf "material,head_style,thread_diameter_in,length_in,thread_class,thread_series,finish,tensile_strength_psi,threads_per_inch,width_across_flats_in" \
   --log-target on \
@@ -142,12 +142,12 @@ p2predict-train \
   --budget thorough
 
 # 6. Generate predictions, ranges, SHAP, and what-if scenarios
-python predict_examples.py
+python case-studies/aerospace-fasteners/predict_examples.py
 
 # 7. Extract dimensional sweeps and generate the PDF report
-python extract_insights.py
-python generate_charts.py
-python generate_quality_report.py
+python case-studies/aerospace-fasteners/extract_insights.py
+python case-studies/aerospace-fasteners/generate_charts.py
+python case-studies/aerospace-fasteners/generate_quality_report.py
 ```
 
 ## Limitations 

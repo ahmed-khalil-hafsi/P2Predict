@@ -31,6 +31,28 @@ _TARGET_ENCODER_TAKES_SPLITTER = (
 )
 
 
+MAX_ONE_HOT = 300
+
+
+def source_columns(preprocessor) -> list[str]:
+    """The spec behind each column the fitted preprocessor puts out, in order.
+
+    Read from the encoders, not from the output names: "finish" with the value
+    "type_B" is named finish_type_B, which reads as a column "finish_type".
+    """
+    out = []
+    for _, transformer, columns in preprocessor.transformers_:
+        if transformer == "drop" or not len(columns):
+            continue
+        last = transformer[-1] if isinstance(transformer, Pipeline) else transformer
+        widths = getattr(last, "_n_features_outs", None)
+        if widths is None:
+            widths = [1] * len(columns)
+        for column, width in zip(columns, widths):
+            out += [column] * int(width)
+    return out
+
+
 class FeatureClipper(TransformerMixin, BaseEstimator):
     """Winsorize numeric columns at Tukey IQR bounds learned during ``fit``.
 
@@ -73,19 +95,26 @@ class LogWhereWide(TransformerMixin, BaseEstimator):
     """Take the log of positive numeric columns that span a wide range.
 
     Price usually scales as a power of size, weight or capacity, which is a
-    straight line once both sides are logged. Columns that are not strictly
-    positive, or barely vary, stay as they are. Values are floored at half the
-    training minimum, so a zero in a later file can't become -infinity.
+    straight line once both sides are logged. Columns with negative values or
+    many zeros, or that barely vary, stay as they are. Values are floored at half
+    the smallest positive one, so a stray zero can't become -infinity.
     """
 
-    def __init__(self, min_ratio=3.0):
+    def __init__(self, min_ratio=3.0, max_zero_share=0.05):
         self.min_ratio = min_ratio
+        self.max_zero_share = max_zero_share
 
     def fit(self, X, y=None):
         X = np.asarray(X, dtype=float)
         self.n_features_in_ = X.shape[1]
-        low, high = X.min(axis=0), X.max(axis=0)
-        self.log_ = (low > 0) & (high > self.min_ratio * np.maximum(low, 1e-300))
+        high = X.max(axis=0)
+        # A few zeros mean "not recorded". One used to switch the log off for the
+        # whole column, which made the typical error several times larger.
+        few_zeros = (X.min(axis=0) >= 0) & (
+            (X == 0).mean(axis=0) <= self.max_zero_share
+        )
+        low = np.where(X > 0, X, np.inf).min(axis=0)
+        self.log_ = few_zeros & np.isfinite(low) & (high > self.min_ratio * np.maximum(low, 1e-300))
         self.floor_ = np.where(self.log_, low / 2.0, -np.inf)
         return self
 
@@ -203,7 +232,15 @@ def build_preprocessor(numerical_cols, categorical_cols, model_family="tree",
         categorical_transformer = Pipeline(
             steps=[
                 ("impute", SimpleImputer(strategy="most_frequent")),
-                ("onehot", OneHotEncoder(handle_unknown="ignore")),
+                ("onehot", OneHotEncoder(
+                    handle_unknown="ignore",
+                    # Thousands of suppliers or finishes made one fit take
+                    # longer than everything else together. The rare ones share
+                    # a column here; the trees still see each by itself.
+                    max_categories=(
+                        MAX_ONE_HOT if model_family == "log_linear" else None
+                    ),
+                )),
             ]
         )
     else:

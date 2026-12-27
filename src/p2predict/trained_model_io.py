@@ -1,6 +1,7 @@
 import datetime
 import itertools
 import os
+import re
 from pathlib import Path
 
 import joblib
@@ -37,6 +38,16 @@ def SaveModel(model_metadata, model_name):
     if str(parent) not in ("", "."):
         parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(model_metadata, model_name)
+
+
+_NOT_IN_A_FILE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
+
+
+def safe_filename_part(text: str) -> str:
+    """``text`` fit to be part of a file name on every system. For values that
+    come from the user's data, such as a column name in a model's file name.
+    Spaces and other letters stay."""
+    return _NOT_IN_A_FILE_NAME.sub("_", str(text))[:60].strip(" .") or "price"
 
 
 def save_new_model(model_metadata, folder: Path, stem: str) -> Path:

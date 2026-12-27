@@ -34,12 +34,18 @@ Predict (``p2predict ... --json``)
       "predictions": [             # one entry per input row
         {
           "input": {feature: value, ...},
-          "prediction": float
+          "prediction": float,
+          "decision": str,         # batch mode only, as in "judgment" below
+          "note": str              # batch mode only: a spec that is missing,
+                                   # unreadable or new to the model, or ""
         },
         ...
       ],
-      "interval": {                # present when --interval N was passed
+      "interval": null | {         # present when --interval N was passed; null
+                                   # when this model can't give one, and why is
+                                   # in "interval_unavailable"
         "coverage": float,         # e.g. 0.90
+        "coverage_supported": float,  # less when too few parts were checked
         "per_row": [
           {"low": float, "high": float, "prediction": float},
           ...
@@ -97,12 +103,16 @@ Predict (``p2predict ... --json``)
         "already_bought": int,       # rows whose specs AND price are in the
                                      # training file: your own price list
         "check_units": int, "not_judged": int, "saved_to": str | null,
+        "price_column_used": str,
+        "without_volume": int,       # flagged parts with no readable volume
         "parts": [{"id", "paid", "estimate", "low", "high", "over_pct",
-                   "money_over", "position", "this_far", "note"}, ...]
+                   "money_over", "position", "this_far", "decision", "note"}, ...]
       },
       "batch": {                   # present in batch mode (-i)
         "csv_path": str,           # where predictions got written
-        "n_rows": int
+        "n_rows": int,
+        "needs_attention": int,    # rows with a "note"
+        "prediction_column": str   # the names the added columns got
       }
     }
 
@@ -194,6 +204,8 @@ import math
 import sys
 from typing import Any
 
+import click
+
 JSON_SCHEMA_VERSION = "1.0"
 
 
@@ -229,9 +241,51 @@ def _nan_to_none(obj: Any) -> Any:
 def emit(payload: dict[str, Any]) -> None:
     """Write the JSON payload to stdout. Single source of truth so the
     serialisation options stay consistent across the two CLIs."""
-    sys.stdout.write(to_json(payload, indent=2, ensure_ascii=False))
+    # A pipe on Windows can't carry every letter; \u escapes always get through.
+    encoding = (getattr(sys.stdout, "encoding", None) or "utf-8").lower()
+    escape = not encoding.replace("-", "").startswith("utf")
+    sys.stdout.write(to_json(payload, indent=2, ensure_ascii=escape))
     sys.stdout.write("\n")
     sys.stdout.flush()
+
+
+def tolerate_any_letter() -> None:
+    """Print a "?" rather than crash on a letter the terminal or pipe can't show."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass            # captured or replaced by the caller
+
+
+class JsonErrorCommand(click.Command):
+    """A command whose ``--json`` errors are JSON too, whatever went wrong: a
+    mistyped option, a file that can't be opened, a value that can't be read."""
+
+    json_name = ""
+
+    def main(self, args=None, prog_name=None, complete_var=None,
+             standalone_mode=True, **extra):
+        args = list(sys.argv[1:] if args is None else args)
+        tolerate_any_letter()
+        if not standalone_mode:
+            return super().main(args, prog_name, complete_var, False, **extra)
+        as_json = "--json" in args
+        try:
+            if not as_json:
+                return super().main(args, prog_name, complete_var, True, **extra)
+            result = super().main(args, prog_name, complete_var, False, **extra)
+        except click.ClickException as exc:
+            emit_error(self.json_name, "bad_options", exc.format_message())
+        except (OSError, ValueError) as exc:
+            # What the system says about a file, or the model stack about a value.
+            code = "file_error" if isinstance(exc, OSError) else "invalid_input"
+            if as_json:
+                emit_error(self.json_name, code, str(exc))
+            click.echo(f"Aborted: {exc}", err=True)
+            raise SystemExit(1)
+        # --version and --help return their exit code; a command, its result.
+        raise SystemExit(result if type(result) is int else 0)
 
 
 def emit_error(command: str, code: str, message: str, exit_code: int = 1) -> None:

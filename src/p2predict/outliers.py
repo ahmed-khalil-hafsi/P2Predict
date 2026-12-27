@@ -54,6 +54,9 @@ import pandas as pd
 
 POLICIES = ("keep", "warn", "drop", "winsorize")
 IQR_MULTIPLIER = 1.5
+# In a column where most parts share one value, up to this share of others is
+# taken for mistakes.
+MAX_SHARE_OFF_THE_POINT = 0.10
 
 
 def detect_outliers(values, multiplier=IQR_MULTIPLIER):
@@ -78,7 +81,11 @@ def detect_outliers(values, multiplier=IQR_MULTIPLIER):
         # not equal to the central point is, by definition, outside the
         # central 50%, so we flag it; bounds collapse to that point.
         point = float(q1)
-        mask = (series != point).fillna(False)
+        mask = (series != point) & series.notna()
+        if mask.sum() > MAX_SHARE_OFF_THE_POINT * len(finite):
+            # Most parts have no holes and some do: that is a spec, not a typo.
+            # Capping erased it, and dropping threw out every part with holes.
+            return pd.Series(False, index=series.index), float("nan"), float("nan")
         return mask, point, point
 
     lower = float(q1 - multiplier * iqr)

@@ -73,7 +73,7 @@ def training_domain(loaded: dict) -> dict:
     source = "unknown"
 
     stored = loaded.get("feature_domain")
-    if isinstance(stored, dict) and stored:
+    if isinstance(stored, dict):     # empty: every spec is text, so nothing to check
         numeric = {k: dict(v) for k, v in stored.items()}
         source = "stored"
     else:
@@ -129,6 +129,17 @@ def _numeric_issue(feature, value, lo, hi):
     return {"feature": feature, "kind": "numeric_out_of_range", "detail": detail}
 
 
+def plain(value, limit: int = 40) -> str:
+    """Text from the user's file as a sentence may show it: one line, cut short.
+
+    Agents repeat these sentences, and a supplier's file can hold anything, line
+    breaks and instructions to the agent included.
+    """
+    text = "".join(c if c.isprintable() else " " for c in str(value))
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def _fmt(v: float) -> str:
     if v == int(v) and abs(v) < 1e15:
         return f"{int(v):,}"
@@ -166,8 +177,8 @@ def check_part(features: dict, domain: dict) -> dict:
                     "feature": feature,
                     "kind": "unseen_category",
                     "detail": (
-                        f"'{value}' was never in the data — it is being priced "
-                        f"as the catalog average, not as '{value}'"
+                        f"'{plain(value)}' was never in the data — it is being "
+                        f"priced as the catalog average, not as '{plain(value)}'"
                     ),
                 })
             continue
@@ -194,7 +205,7 @@ def check_part(features: dict, domain: dict) -> dict:
 
     say = _say_to_user(status, issues, source)
     if missing:
-        names = ", ".join(f"'{f}'" for f in missing)
+        names = ", ".join(f"'{plain(f)}'" for f in missing)
         gap = (
             f"There is no usable value for {names}, so the model filled the gap with "
             "its own assumption. Add it for a price you can rely on."

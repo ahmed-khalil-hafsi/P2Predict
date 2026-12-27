@@ -1,5 +1,7 @@
 import math
+import itertools
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -9,16 +11,23 @@ import numpy as np
 import pandas as pd
 import questionary
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.pretty import Pretty
 from rich.table import Table
 
 from p2predict.cmdline_io import print_logo
 from p2predict.explain import Explanation, explain_batch, explain_row, top_drivers
-from p2predict.input_checks import CsvReadError, read_parts_csv, write_parts_csv
-from p2predict.intervals import coverage_health, predict_interval
+from p2predict.input_checks import (
+    CsvReadError,
+    add_columns_to_csv,
+    read_parts_csv,
+    without_formulas,
+    write_parts_csv,
+)
+from p2predict.intervals import coverage_health, predict_interval, supported_coverage
 from p2predict.judgment import money
-from p2predict.json_output import JSON_SCHEMA_VERSION, emit, emit_error
+from p2predict.json_output import JSON_SCHEMA_VERSION, JsonErrorCommand, emit, emit_error
 # NOTE: the JSON serializers (_interval_per_row, _explanation_to_dict,
 # _whatif_to_dict) are defined LOCALLY below, on purpose. They are NOT imported
 # from model_utils. The CLI ``--json`` schema is versioned (JSON_SCHEMA_VERSION)
@@ -260,8 +269,8 @@ def _print_explanation(console, explanation: Explanation, target_name: str) -> N
         )
 
 
-def _print_interval(console, interval_result, target_name: str, coverage_pct: int) -> None:
-    out_of_10 = round(coverage_pct / 10)
+def _print_interval(console, interval_result, target_name: str) -> None:
+    coverage_pct = round(100 * interval_result.coverage)    # what it can promise
     table = Table(
         title=f"Likely range ({coverage_pct}%)",
         show_header=True,
@@ -278,7 +287,7 @@ def _print_interval(console, interval_result, target_name: str, coverage_pct: in
     )
     console.print(table)
     console.print(
-        f"The {target_name.lower()} for about {out_of_10} in 10 similar "
+        f"The {target_name.lower()} for about {coverage_pct}% of similar "
         f"parts falls in this range. Quotes outside it are unusual "
         "and worth questioning.",
         style="italic dim",
@@ -420,25 +429,55 @@ def _print_judgment(console, judgment: dict) -> None:
     style = {"benchmark": "green", "negotiate": "green", "compare_only": "yellow",
              "get_quote": "red"}[judgment["decision"]]
     console.print(Panel(
-        f"{judgment['say_to_user']}\n[bold]Next:[/bold] {judgment['next_step']}",
+        f"{escape(judgment['say_to_user'])}\n[bold]Next:[/bold] "
+        f"{escape(judgment['next_step'])}",
         title="What this is good for", border_style=style,
     ))
+
+
+def _priced_copy(path) -> str:
+    """``rfq_priced.csv`` next to ``rfq.csv``, or ``rfq_priced_2.csv``... if taken."""
+    path = Path(path)
+    ending = "".join(path.suffixes[-2:]) if path.suffix == ".gz" else path.suffix
+    stem = path.name.removesuffix(ending)
+    for n in itertools.count(1):
+        copy = path.with_name(f"{stem}_priced{'' if n == 1 else f'_{n}'}{ending}")
+        if not copy.exists():
+            return str(copy)
+
+
+def _parse_part(text: str, features) -> dict:
+    """``-p "Weight:100, Region:EU"``. A value may hold a comma or a colon, as long
+    as the next spec is one the model knows."""
+    items = [item.split(":") for item in text.split(",")]
+    if not all(len(item) == 2 for item in items):
+        names = "|".join(sorted(map(re.escape, features), key=len, reverse=True))
+        items = [
+            item.split(":", 1) for item in re.split(rf",\s*(?=(?:{names})\s*:)", text)
+        ]
+        if not all(len(item) == 2 for item in items):
+            raise ValueError(
+                f"Can't read -p '{text}'. Write each spec as name:value, separated by "
+                "commas, e.g. \"weight:100,color:red\"."
+            )
+    return {name.strip(): value.strip() for name, value in items}
 
 
 def _screen(price_model, path, price_column, id_column, volume_column, output,
             response, json_mode, console):
     """--screen: rank a file of prices by how far they sit above their specs."""
-    if output and os.path.exists(output):
-        _abort(json_mode, console, "file_exists", f"'{output}' already exists.")
     try:
-        parts = read_parts_csv(path, text_columns=price_model.categories)
+        parts = read_parts_csv(
+            path, text_columns=price_model.categories,
+            as_written=[id_column] if id_column else (),
+        )
         table, summary = price_model.find_overpriced(
             parts, price_column, id_column=id_column, volume_column=volume_column
         )
     except (CsvReadError, ValueError) as exc:
         _abort(json_mode, console, "bad_input", str(exc))
     if output:
-        write_parts_csv(table, output, parts.attrs["csv_format"])
+        write_parts_csv(without_formulas(table), output, parts.attrs["csv_format"])
     response["judgment"] = summary.pop("judgment")
     response["screening"] = {
         **summary, "saved_to": output, "parts": table.to_dict("records"),
@@ -450,8 +489,10 @@ def _screen(price_model, path, price_column, id_column, volume_column, output,
                      "Over a year" if volume_column else "Over a piece"):
             view.add_column(name, justify="left" if name == "Part" else "right")
         for row in table[table["position"].eq("unusually_high")].head(15).to_dict("records"):
-            view.add_row(str(row["id"]), money(row["paid"]), money(row["estimate"]),
-                         f"{row['over_pct']:+.0f}%", money(row["money_over"]))
+            over = row["money_over"]
+            view.add_row(escape(str(row["id"])), money(row["paid"]), money(row["estimate"]),
+                         f"{row['over_pct']:+.0f}%",
+                         "no volume" if math.isnan(over) else money(over))
         if view.row_count:
             console.print(view)
         if output:
@@ -459,7 +500,9 @@ def _screen(price_model, path, price_column, id_column, volume_column, output,
     return table["estimate"].to_numpy()
 
 
-class _PredictCommand(click.Command):
+class _PredictCommand(JsonErrorCommand):
+    json_name = "predict"
+
     # `p2predict train` is the natural guess, but training is its own binary.
     def parse_args(self, ctx, args):
         if args and args[0] == "train":
@@ -481,7 +524,7 @@ class _PredictCommand(click.Command):
               help="Path to the trained model file (.model)")
 @click.option("-p", "--predict_using",
               help='Feature values, e.g. "weight:100,color:red"')
-@click.option("-i", "--predict_file", type=click.Path(exists=True),
+@click.option("-i", "--predict_file", type=click.Path(exists=True, dir_okay=False),
               help="CSV file containing feature values for batch prediction")
 @click.option("--explain", "explain_flag", is_flag=True, default=False,
               help="Show per-feature SHAP attribution alongside the prediction.")
@@ -508,7 +551,9 @@ class _PredictCommand(click.Command):
 @click.option("--volume-column", default=None,
               help="With --screen: pieces per year, to rank by money.")
 @click.option("-o", "--output", type=click.Path(dir_okay=False), default=None,
-              help="With --screen: save every row to this new CSV file.")
+              help="With -i: the new CSV file to save to. Batch prediction otherwise "
+                   "saves next to the input file, as <name>_priced.csv. The input "
+                   "file is never changed.")
 @click.option("--json", "json_mode", is_flag=True, default=False,
               help="Emit machine-readable JSON to stdout instead of "
                    "Rich-formatted tables. Useful for agents and scripts. "
@@ -548,6 +593,10 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
         _abort(json_mode, console, "bad_output_path",
                f"there is no folder for '{output}'. Create it, or give a path in "
                "a folder that exists.")
+    if screen_column is not None and not screen_column.strip():
+        _abort(json_mode, console, "bad_options", "--screen needs the name of a column.")
+    if output and os.path.exists(output):
+        _abort(json_mode, console, "file_exists", f"'{output}' already exists.")
     if screen_column and predict_using:
         _abort(json_mode, console, "conflicting_options",
                "--screen reads prices from a file (-i); -p prices one part. Use "
@@ -589,17 +638,17 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
         table.add_column("Feature", style="dim", width=20)
         table.add_column("Type", justify="right")
         for feature, feature_type in feature_types.items():
-            table.add_row(feature, feature_type)
+            table.add_row(escape(feature), feature_type)
         console.print(table)
 
-        console.print(f"\nTarget feature: [bold blue]'{loaded['target_feature']}'[/bold blue]")
+        console.print(f"\nTarget feature: [bold blue]'{escape(loaded['target_feature'])}'[/bold blue]")
 
         if all_categories:
             console.print("\nCategorical Features:")
             for feature, categories in all_categories.items():
-                console.print(f"[bold]{feature}[/bold]")
+                console.print(f"[bold]{escape(feature)}[/bold]")
                 for category in categories:
-                    console.print(f"  • {category}")
+                    console.print(f"  • {escape(str(category))}")
                 console.print("")
         else:
             console.print("No categorical features to display.", style="italic")
@@ -613,6 +662,7 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
     # Decide whether the model can support a likely-range interval at all,
     # and whether to soft-warn about a small calibration set.
     interval_soft_warning: Optional[str] = None
+    interval_unavailable: Optional[str] = None
     if interval_coverage is not None:
         warning = coverage_health(calibration)
         if warning and (calibration is None or calibration.get("n_calibration", 0) == 0):
@@ -620,9 +670,17 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
                 console.print(
                     f"Likely range disabled: {warning}.", style="italic yellow"
                 )
-            interval_coverage = None
+            interval_coverage, interval_unavailable = None, warning
         elif warning:
             interval_soft_warning = warning
+        if interval_coverage is not None:
+            n = int(calibration.get("n_calibration", len(calibration["residuals"])))
+            most = supported_coverage(n, interval_coverage / 100.0)
+            if most < interval_coverage / 100.0:
+                interval_soft_warning = (
+                    f"{n} checked parts can support {100 * most:.0f}% at most, "
+                    f"not {interval_coverage}%, so this is a {100 * most:.0f}% range"
+                )
 
     # --whatif is inline-only (needs a single base scenario).
     if whatif_spec is not None and predict_file:
@@ -634,8 +692,9 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
         (quote is not None, predict_using, "--quote", "-p"),
         (volume is not None, quote is not None, "--volume", "--quote"),
         (screen_column, predict_file, "--screen", "-i"),
-        (id_column or volume_column or output, screen_column,
-         "--id-column, --volume-column and --output", "--screen"),
+        (id_column or volume_column, screen_column,
+         "--id-column and --volume-column", "--screen"),
+        (output, predict_file, "--output", "-i"),
     ):
         if given and not needed:
             _abort(json_mode, console, "bad_options", f"{name} only works with {other}.")
@@ -649,6 +708,8 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
         "command": "predict",
         "model": _model_block(model, loaded, target_name),
     }
+    if interval_unavailable:
+        response.update(interval=None, interval_unavailable=interval_unavailable)
 
     def _inline_part(values: dict) -> pd.DataFrame:
         try:
@@ -661,7 +722,7 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
     features_dict = {}
     if predict_using:
         response["mode"] = "inline"
-        features_dict = dict(item.split(":") for item in predict_using.split(","))
+        features_dict = _parse_part(predict_using, loaded["features"])
         features_df = _inline_part(features_dict)
         y = trained.predict(features_df)
         features_df["prediction"] = y
@@ -685,18 +746,25 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
             for question in response.get("quote", {}).get("ask_the_supplier", []):
                 console.print(f"  • {question}")
 
-        if interval_coverage is not None:
+        gaps = price_model._judged(part)[0]["missing_that_matter"]
+        if interval_coverage is not None and gaps:
+            reason = f"no likely range without {', '.join(gaps)}"
+            response.update(interval=None, interval_unavailable=reason)
+            if not json_mode:
+                console.print(escape(reason), style="italic yellow")
+        elif interval_coverage is not None:
             [interval_result] = predict_interval(
                 trained, part, calibration, coverage=interval_coverage / 100.0,
             )
             if not json_mode:
                 print("")
-                _print_interval(console, interval_result, target_name, interval_coverage)
+                _print_interval(console, interval_result, target_name)
                 if interval_soft_warning:
                     console.print(f"Note: {interval_soft_warning}.", style="italic yellow")
             response["interval"] = {
                 "coverage": interval_coverage / 100.0,
                 "per_row": _interval_per_row([interval_result]),
+                "coverage_supported": min(ir.coverage for ir in [interval_result]),
                 "soft_warning": interval_soft_warning,
             }
 
@@ -751,28 +819,32 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
             features_df = read_parts_csv(predict_file, text_columns=all_categories)
         except (CsvReadError, FileNotFoundError) as exc:
             _abort(json_mode, console, "csv_read_error", str(exc))
-        csv_format = features_df.attrs["csv_format"]
         absent = [f for f in loaded["features"] if f not in features_df.columns]
         if absent:
             _abort(json_mode, console, "missing_feature",
                    f"the CSV has no column for {absent}. "
                    f"This model needs {loaded['features']}.")
-        # The user's own cells are written back as they were; only the model
-        # sees the tidied-up copy.
         X_batch = _coerce_features(
             features_df[loaded["features"]].copy(), feature_types, all_categories
         )
         y = trained.predict(X_batch)
-        # A file that already has a price column holds what was really paid (or
-        # quoted). Never replace it with an estimate.
-        out_name = target_name
-        if target_name in features_df.columns:
-            out_name = f"{target_name}_predicted"
-        features_df[out_name] = y
+        judged = price_model._judged(X_batch)
+        notes = [
+            j["in_domain"]["say_to_user"] if j["in_domain"]["issues"]
+            or j["in_domain"]["missing"] else "" for j in judged
+        ]
+        # Never named like the price itself: a later run would take it for a price
+        # that was really paid.
+        out_name = f"{target_name}_predicted"
+        added = {
+            out_name: y, "decision": [j["judgment"]["decision"] for j in judged],
+            "note": notes,
+        }
 
         per_row = [
             {"input": features_df[loaded["features"]].iloc[i].to_dict(),
-             "prediction": float(y[i])}
+             "prediction": float(y[i]), "decision": added["decision"][i],
+             "note": notes[i]}
             for i in range(len(features_df))
         ]
         response["predictions"] = per_row
@@ -782,11 +854,15 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
                 trained, X_batch,
                 calibration, coverage=interval_coverage / 100.0,
             )
-            features_df[f"{target_name}_low"] = [ir.low for ir in intervals]
-            features_df[f"{target_name}_high"] = [ir.high for ir in intervals]
+            for ir, j in zip(intervals, judged):
+                if j["missing_that_matter"]:     # no range holds for these
+                    ir.low = ir.high = float("nan")
+            added[f"{target_name}_low"] = [ir.low for ir in intervals]
+            added[f"{target_name}_high"] = [ir.high for ir in intervals]
             response["interval"] = {
                 "coverage": interval_coverage / 100.0,
                 "per_row": _interval_per_row(intervals),
+                "coverage_supported": min(ir.coverage for ir in intervals),
                 "soft_warning": interval_soft_warning,
             }
         if explain_flag:
@@ -810,20 +886,30 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
                 top1.append(formatted[0])
                 top2.append(formatted[1])
                 top3.append(formatted[2])
-            features_df["top1_driver"] = top1
-            features_df["top2_driver"] = top2
-            features_df["top3_driver"] = top3
+            added.update(top1_driver=top1, top2_driver=top2, top3_driver=top3)
             response["explanation"] = per_row_explanations
 
         # Same separator and decimal mark it came with, so it still opens in
         # the user's Excel.
-        write_parts_csv(features_df, predict_file, csv_format)
+        saved_to = output or _priced_copy(predict_file)
+        names = add_columns_to_csv(predict_file, added, saved_to)
+        n_notes = sum(map(bool, notes))
         response["batch"] = {
-            "csv_path": str(predict_file), "n_rows": int(len(features_df)),
-            "prediction_column": out_name,
+            "csv_path": str(saved_to), "n_rows": int(len(features_df)),
+            "needs_attention": n_notes, "prediction_column": names[out_name],
         }
         if not json_mode:
-            console.print(Panel(Pretty(features_df), title="Prediction"))
+            shown = features_df[loaded["features"]].assign(
+                **{names[k]: v for k, v in added.items() if k != "note"}
+            )
+            console.print(Panel(Pretty(shown), title="Prediction"))
+            console.print(f"Saved to {escape(str(saved_to))}", style="bold green")
+            if n_notes:
+                console.print(
+                    f"{n_notes} of {len(notes)} row(s) have a spec that is missing, "
+                    "can't be read or is new to the model. Don't use those prices; the "
+                    "note column says why.", style="bold yellow",
+                )
 
     else:
         # Interactive mode is incompatible with --json.
@@ -868,7 +954,7 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
                 trained, features_df[loaded["features"]],
                 calibration, coverage=interval_coverage / 100.0,
             )
-            _print_interval(console, interval_result, target_name, interval_coverage)
+            _print_interval(console, interval_result, target_name)
             if interval_soft_warning:
                 console.print(f"Note: {interval_soft_warning}.", style="italic yellow")
         if explain_flag:

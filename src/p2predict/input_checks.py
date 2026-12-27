@@ -10,6 +10,7 @@ import itertools
 import os
 import re
 import tempfile
+import warnings
 from pathlib import Path
 
 import pandas as pd
@@ -82,6 +83,19 @@ def _find_separator(text: str) -> str:
     return best
 
 
+def _refuse_longer_rows(text: str, sep: str) -> None:
+    """A row with more values than the header has columns means a separator inside
+    a value. Every value after it would land in the wrong column."""
+    rows = csv.reader(io.StringIO(text), delimiter=sep)
+    width = len(next(rows, []))
+    for row in rows:
+        if any(cell.strip() for cell in row[width:]):
+            raise CsvReadError(
+                f"Line {rows.line_num} has more values than there are columns. Is there "
+                f"a '{sep}' inside a value? Put quotes around it"
+            )
+
+
 def _localise_numbers(df: pd.DataFrame, raw: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     """Settle what "1,5" and "1.250" mean in a semicolon or tab separated file.
 
@@ -135,7 +149,40 @@ def _localise_numbers(df: pd.DataFrame, raw: pd.DataFrame) -> tuple[pd.DataFrame
     return df, "." if points and not commas else ","
 
 
-def read_parts_csv(file, text_columns=()) -> pd.DataFrame:
+_THOUSANDS = re.compile(r"[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?")
+_PLAIN = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+
+
+def read_thousands(column: pd.Series) -> pd.Series:
+    """A text column with "250,000" in it, as numbers. Left alone otherwise, and
+    when another cell shows that the comma is a decimal ("12,5").
+
+    One such cell turns the whole column into text. Its volume then counted as
+    nothing and its weight as unknown, on the biggest lines of the file. Cells
+    that aren't numbers at all ("20 pins", "TBD") stay as they are.
+    """
+    if pd.api.types.is_numeric_dtype(column):
+        return column
+    text = column.map(lambda v: v.strip() if isinstance(v, str) else v)
+    cells = [v for v in text if isinstance(v, str) and v]
+    grouped = {v for v in cells if _THOUSANDS.fullmatch(v)}
+    numbers = [v for v in cells if v in grouped or _PLAIN.fullmatch(v)]
+    if not grouped or any(
+        "," in v and re.fullmatch(r"[+-]?[\d.,]+", v) for v in cells if v not in grouped
+    ):
+        return column
+    # Mostly words with a stray "1,200" among them is a text column.
+    if 2 * len(numbers) < len(cells):
+        return column
+    out = text.map(
+        lambda v: v.replace(",", "") if isinstance(v, str) and v in grouped else v
+    )
+    if len(numbers) == len(cells):
+        return pd.to_numeric(out.where(out != "", None))
+    return out
+
+
+def read_parts_csv(file, text_columns=(), as_written=()) -> pd.DataFrame:
     """Read a CSV of parts, for training or for batch prediction.
 
     The single reader behind every path that takes a CSV, so the same file
@@ -146,6 +193,9 @@ def read_parts_csv(file, text_columns=()) -> pd.DataFrame:
     ``text_columns`` names columns known to hold text, such as a model's
     categories: a column with nothing but "NA" in it looks empty otherwise.
 
+    ``as_written`` names columns to return exactly as typed, such as the part
+    number: 000123 is not 123.
+
     Raises :class:`CsvReadError`, or ``FileNotFoundError`` when there is no file.
     """
     text, encoding = _decode(file)
@@ -155,7 +205,12 @@ def read_parts_csv(file, text_columns=()) -> pd.DataFrame:
     sep = declared.group(1) if declared else _find_separator(text)
 
     try:
-        df = pd.read_csv(io.StringIO(text), sep=sep)
+        # index_col=False: with a separator at the end of every row, pandas would
+        # take the first column for row names and shift all the others by one.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", pd.errors.ParserWarning)
+            df = pd.read_csv(io.StringIO(text), sep=sep, index_col=False)
+        _refuse_longer_rows(text, sep)
         if df.empty:
             raise CsvReadError("CSV file is empty")
         gaps = [
@@ -168,7 +223,10 @@ def read_parts_csv(file, text_columns=()) -> pd.DataFrame:
             )
         ]
         decimal = "."
-        if gaps or sep != ",":
+        if sep == ",":
+            for i in range(df.shape[1]):
+                df.isetitem(i, read_thousands(df.iloc[:, i]))
+        if gaps or sep != "," or any(c in df.columns for c in as_written):
             raw = pd.read_csv(
                 io.StringIO(text), sep=sep, dtype=str, keep_default_na=False,
                 index_col=False,
@@ -181,6 +239,9 @@ def read_parts_csv(file, text_columns=()) -> pd.DataFrame:
                     if df.dtypes.iloc[i] == object or df.iloc[:, i].isna().all():
                         cells = raw.iloc[:, i]
                         df.isetitem(i, cells.where(~cells.isin(markers)).to_numpy())
+                for i, col in enumerate(df.columns):
+                    if col in as_written:
+                        df.isetitem(i, raw.iloc[:, i].to_numpy())
     except pd.errors.EmptyDataError:
         raise CsvReadError("CSV file is empty") from None
     except pd.errors.ParserError as e:
@@ -197,6 +258,55 @@ def read_parts_csv(file, text_columns=()) -> pd.DataFrame:
     # What write_parts_csv needs to save it the way it came.
     df.attrs["csv_format"] = {"sep": sep, "decimal": decimal, "encoding": encoding}
     return df
+
+
+def unused_name(name: str, taken) -> str:
+    """``name``, or ``name_2``, ``name_3``... if the file already has it."""
+    names, n = set(taken), 1
+    while (name if n == 1 else f"{name}_{n}") in names:
+        n += 1
+    return name if n == 1 else f"{name}_{n}"
+
+
+def add_columns_to_csv(source, columns: dict, output) -> dict[str, str]:
+    """Save the CSV ``source`` to ``output`` with ``columns`` added at the end.
+
+    Every cell of the user's file stays exactly as typed: read as numbers and
+    written back, 000123 became 123 and part number 1E5 became 100000.0. A
+    column the file already has is never replaced. Returns the name each new
+    column got.
+    """
+    text, encoding = _decode(source)
+    csv_format = read_parts_csv(source).attrs["csv_format"]
+    declared = re.match(r"sep=(.)\r?\n", text)
+    if declared:
+        text = text[declared.end():]
+    table = pd.read_csv(
+        io.StringIO(text), sep=csv_format["sep"], dtype=str, keep_default_na=False,
+        index_col=False,
+    )
+    # pandas renames a repeated or blank header; the user's own goes back.
+    header = next(csv.reader(io.StringIO(text), delimiter=csv_format["sep"]))
+    own = header[: table.shape[1]] if len(header) >= table.shape[1] else list(table.columns)
+    given, taken = {}, [*own, *table.columns]
+    for name, values in columns.items():
+        given[name] = unused_name(name, taken)
+        taken.append(given[name])
+        table[given[name]] = list(values)
+    table.columns = [*own, *given.values()]
+    write_parts_csv(table, output, csv_format)
+    return given
+
+
+def without_formulas(df: pd.DataFrame) -> pd.DataFrame:
+    """Text cells that a spreadsheet would run get an apostrophe in front. For
+    files P2Predict makes out of names and part numbers someone else typed."""
+    def quiet(value):
+        if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + value
+        return value
+
+    return df.apply(lambda c: c.map(quiet) if not pd.api.types.is_numeric_dtype(c) else c)
 
 
 def write_parts_csv(df: pd.DataFrame, file, csv_format: dict) -> None:

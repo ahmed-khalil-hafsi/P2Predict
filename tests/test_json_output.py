@@ -308,9 +308,9 @@ def test_predict_batch_json_includes_per_row_predictions(
     assert doc["mode"] == "batch"
     assert len(doc["predictions"]) == 3
     assert doc["batch"]["n_rows"] == 3
-    # CSV side effect still happens.
-    written = pd.read_csv(batch_path)
-    assert "Price" in written.columns
+    # The new file is written all the same.
+    written = pd.read_csv(doc["batch"]["csv_path"])
+    assert "Price_predicted" in written.columns
     assert "Price_low" in written.columns
     assert "Price_high" in written.columns
 

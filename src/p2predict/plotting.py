@@ -2,6 +2,9 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
+
+# A "$" in a column name is a currency, not the start of a formula.
+plt.rcParams["text.parse_math"] = False
 from matplotlib.backends.backend_pdf import PdfPages
 
 # Quality stats live in p2predict.quality (the single source) so the PDF and
@@ -208,7 +211,7 @@ def _render_summary_page(pdf, y_test, y_pred, *, target_name, model_name, n_trai
         ("Model", model_name or "—"),
         ("Target", target_name),
         ("Training rows", f"{n_train:,}" if n_train is not None else "—"),
-        ("Holdout rows", f"{metrics['n_test']:,}"),
+        ("Parts checked", f"{metrics['n_test']:,}"),
         ("Report date", training_date or "—"),
     ])
     _draw_metric_table(ax_metrics, title="Performance", rows=[
@@ -227,7 +230,7 @@ def _render_summary_page(pdf, y_test, y_pred, *, target_name, model_name, n_trai
     ax_scatter.plot([lo, hi], [lo, hi],
                     color=THEME["amber"], linewidth=1.2, linestyle="--")
     ax_scatter.set_title(
-        f"Predicted vs actual  ·  holdout n = {metrics['n_test']}",
+        f"Predicted vs actual  ·  {metrics['n_test']} parts the model had not seen",
         fontsize=12, loc="left", pad=12, weight="bold",
     )
     # Inline line label — replaces a floating legend with a labeled reference.

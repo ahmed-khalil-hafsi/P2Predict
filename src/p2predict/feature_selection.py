@@ -102,7 +102,14 @@ def find_leaky_features(data, target_column, threshold=0.97):
         if len(pair) < 3 or pair.iloc[:, 0].nunique() < 2 or pair.iloc[:, 1].nunique() < 2:
             continue
         corr = pair.iloc[:, 0].corr(pair.iloc[:, 1])
-        if corr is not None and not pd.isna(corr) and abs(corr) >= threshold:
+        if pd.isna(corr):
+            continue
+        # With few parts an honest main spec (weight) can reach the threshold by
+        # luck, so the correlation has to clear it by more than its own error.
+        sure = min(abs(corr), 1 - 1e-12)
+        if len(pair) > 3:
+            sure = np.tanh(np.arctanh(sure) - 1.645 / np.sqrt(len(pair) - 3))
+        if sure >= threshold:
             leaks.append({
                 "feature": col,
                 "correlation": round(float(corr), 4),

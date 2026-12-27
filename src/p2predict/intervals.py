@@ -129,7 +129,9 @@ class IntervalResult:
     low: float
     prediction: float
     high: float
-    coverage: float  # the realised target coverage, e.g. 0.90 for 90%
+    # What the range can promise, e.g. 0.90: the coverage asked for, or less when
+    # too few parts were checked to support it (see ``supported_coverage``).
+    coverage: float
     band: Optional[str] = None
 
 
@@ -198,6 +200,15 @@ def _conformal_quantile(residuals: np.ndarray, alpha: float) -> float:
     # Clip to (0, 1] so np.quantile is well-defined for tiny n.
     q_level = min(1.0, np.ceil((n + 1) * (1.0 - alpha)) / n)
     return float(np.quantile(residuals, q_level, method="higher"))
+
+
+def supported_coverage(n: int, coverage: float) -> float:
+    """The share of parts a range from ``n`` checked parts can promise to hold.
+
+    The widest range is the largest miss seen, and a new part misses by more than
+    that once in n + 1. So 20 checked parts support 95%, however much is asked.
+    """
+    return min(coverage, n / (n + 1))
 
 
 def _build_bands(cal_preds: np.ndarray, residuals: np.ndarray, alpha: float):
@@ -287,11 +298,17 @@ def predict_interval(
     if bands is None:
         q_hat = np.full(preds.shape, q_global)
         band_labels = [None] * len(preds)
+        n_behind = np.full(preds.shape, len(residuals))
     else:
         edges, band_q_hats, labels = bands
         band_of = np.searchsorted(edges, preds, side="right")
         q_hat = np.asarray(band_q_hats, dtype=float)[band_of]
         band_labels = [labels[b] for b in band_of]
+        sizes = np.bincount(
+            np.searchsorted(edges, np.asarray(cal_preds, dtype=float), side="right"),
+            minlength=N_BANDS,
+        )
+        n_behind = sizes[band_of]
 
     if in_log_space:
         # Multiplicative bounds in price space.
@@ -304,9 +321,9 @@ def predict_interval(
     return [
         IntervalResult(
             low=float(lo), prediction=float(p), high=float(hi),
-            coverage=coverage, band=band,
+            coverage=supported_coverage(int(n), coverage), band=band,
         )
-        for lo, p, hi, band in zip(low, preds, high, band_labels)
+        for lo, p, hi, band, n in zip(low, preds, high, band_labels, n_behind)
     ]
 
 

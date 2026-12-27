@@ -22,6 +22,7 @@ import math
 
 import numpy as np
 
+from p2predict.domain import plain
 from p2predict.quality import interval_reliability
 
 # benchmark     tight range, sound model: may set a target price
@@ -124,15 +125,17 @@ def thin_sentence(thin: list[tuple]) -> str:
     """``thin``: ``(spec, value, number of parts)`` for each rarely seen value."""
     return " ".join(
         f"Only {n} of your past parts {'has' if n == 1 else 'have'} "
-        f"{name} '{value}', so that rests on very little."
+        f"{plain(name)} '{plain(value)}', so that rests on very little."
         for name, value, n in thin
     )
 
 
 def judge_part(estimate, low, high, *, in_domain: dict, model_verdict: str | None,
-               thin=()) -> dict:
+               thin=(), gaps=()) -> dict:
     """The judgment for one part. ``low`` and ``high`` are its 9-in-10 range,
-    or None when the model can't give one; ``thin`` as in ``thin_sentence``."""
+    or None when the model can't give one; ``thin`` as in ``thin_sentence``.
+    ``gaps``: specs nobody gave that matter for the price. The estimate is then
+    that of an average part, and no range measured on complete parts holds."""
     if not is_price(estimate):
         return _no_price("price this part")
     decision, because = "benchmark", []
@@ -149,6 +152,8 @@ def judge_part(estimate, low, high, *, in_domain: dict, model_verdict: str | Non
     elif status == "unknown":
         limit("negotiate", "some specs are missing or could not be checked")
 
+    if gaps:
+        limit("compare_only", "a spec that matters is missing")
     if thin:
         limit("compare_only", "a spec that matters was seen on very few parts")
 
@@ -161,7 +166,9 @@ def judge_part(estimate, low, high, *, in_domain: dict, model_verdict: str | Non
     }.get(verdict, ""))
 
     factor = _range_factor(estimate, low, high)
-    if factor is None:
+    if gaps:
+        factor = None
+    elif factor is None:
         limit("negotiate", "the model can't say how sure it is")
     else:
         reach = _RANGE_LIMIT[interval_reliability(low, estimate, high)]
@@ -170,16 +177,23 @@ def judge_part(estimate, low, high, *, in_domain: dict, model_verdict: str | Non
             "get_quote": "the likely range is too wide",
         }.get(reach, ""))
 
-    say = _part_sentence(decision, estimate, low, high, factor, in_domain)
+    say = _part_sentence(decision, estimate, low, high, factor, in_domain, gaps)
     if thin and status != "out_of_domain":
         say += " " + thin_sentence(thin)
     return {
         "decision": decision,
         "say_to_user": say,
-        "next_step": _NEXT[decision],
+        "next_step": (
+            f"Ask the user for {_names(gaps)}, then ask again."
+            if gaps and status != "out_of_domain" else _NEXT[decision]
+        ),
         "never_say": _NEVER[decision],
         "because": because,
     }
+
+
+def _names(specs) -> str:
+    return ", ".join(f"'{plain(s)}'" for s in specs)
 
 
 def _range_factor(estimate, low, high):
@@ -198,12 +212,17 @@ def usable_range(estimate, low, high) -> dict | None:
     return {"low": low, "high": high, "nine_in_ten": True}
 
 
-def _part_sentence(decision, estimate, low, high, factor, in_domain) -> str:
+def _part_sentence(decision, estimate, low, high, factor, in_domain, gaps=()) -> str:
     if in_domain["status"] == "out_of_domain":
         named = "; ".join(i["detail"] for i in in_domain["issues"][:3])
         return (
             f"I can't price this part from your history: {named}. "
             "Get a quote for it."
+        )
+    if gaps:
+        return (
+            f"Without {_names(gaps)} I can only say what an average part costs: very "
+            f"roughly {money(estimate)}. This part could cost far more or less."
         )
     if factor is not None and factor > SHOW_RANGE_MAX_FACTOR:
         return "I can't give a usable price range for this part. Get a quote for it."
@@ -230,8 +249,7 @@ def _part_sentence(decision, estimate, low, high, factor, in_domain) -> str:
         ),
     }[decision]
     if in_domain["status"] == "unknown" and in_domain.get("missing"):
-        gaps = ", ".join(f"'{m}'" for m in in_domain["missing"])
-        text += f" I had no usable value for {gaps}; add it for a better answer."
+        text += f" I had no usable value for {_names(in_domain['missing'])}; add it for a better answer."
     return text
 
 
@@ -305,9 +323,42 @@ def quote_position(quote: float, estimate: float, ratios: np.ndarray) -> dict:
     return {"position": position, "this_far": count, "of": n}
 
 
+def standing(quote, estimate, part: dict, ratios, *, in_domain: dict,
+             without_this_part=False, low=None, high=None,
+             ) -> tuple[dict, str | None]:
+    """Where a price stands, and if that can't be said, why: "no_estimate",
+    "outside", "too_rough" or "missing". One rule for one quote and for a whole
+    file, so that ``check_quote`` and ``find_overpriced`` can't disagree.
+
+    ``without_this_part``: the estimate was made by models that never saw this
+    part. They priced it with the same specs blank, so a gap is no obstacle.
+    """
+    where = quote_position(quote, estimate, ratios)
+    cannot = {"position": "cannot_judge", "this_far": None, "of": len(ratios)}
+    if where["position"] == "cannot_judge":
+        return where, "no_estimate"
+    if in_domain["status"] == "out_of_domain":
+        return cannot, "outside"
+    if where["position"] == "check_units":
+        return where, None
+    # A wide range still shows a price far outside it. One this wide shows nothing,
+    # and ``predict`` doesn't state an estimate for such a part either.
+    factor = _range_factor(estimate, low, high)
+    if factor is not None and factor > SHOW_RANGE_MAX_FACTOR:
+        return cannot, "too_rough"
+    if in_domain.get("missing") and not without_this_part:
+        return cannot, "missing"
+    return where, None
+
+
 def judge_quote(quote, estimate, part: dict, ratios, *, in_domain: dict,
-                annual_volume=None) -> dict:
-    """The judgment for a quote, given the judgment for its part."""
+                annual_volume=None, without_this_part=False,
+                with_this_part=None, low=None, high=None) -> dict:
+    """The judgment for a quote, given the judgment for its part.
+
+    ``with_this_part``: the estimate that includes the user's own purchases of
+    this very part, when it says something else than the one made without them.
+    """
     if not is_price(estimate) or not is_price(quote):
         return {
             "quote": quote if is_price(quote) else None, "estimate": None,
@@ -320,10 +371,26 @@ def judge_quote(quote, estimate, part: dict, ratios, *, in_domain: dict,
     out = {
         "quote": quote, "estimate": estimate,
         "gap": gap, "gap_pct": round(pct, 1),
-        **quote_position(quote, estimate, ratios),
     }
+    where, obstacle = standing(
+        quote, estimate, part, ratios, in_domain=in_domain,
+        without_this_part=without_this_part, low=low, high=high,
+    )
+    out.update(where)
     position = out["position"]
-    if in_domain["status"] == "out_of_domain":
+    if obstacle == "too_rough":
+        out.update(estimate=None, gap=None, gap_pct=None)
+        out["judgment"] = {
+            **part,
+            "say_to_user": (
+                f"I can't say whether {money(quote)} is fair: the likely range for "
+                "this part is too wide to compare a quote with. Compare it with a "
+                "second supplier's quote."
+            ),
+            "next_step": "Get a second quote.",
+        }
+        return out
+    if obstacle == "outside":
         # The estimate means nothing here, so neither does a gap to it.
         out.update(position="cannot_judge", estimate=None, gap=None, gap_pct=None,
                    this_far=None)
@@ -338,8 +405,35 @@ def judge_quote(quote, estimate, part: dict, ratios, *, in_domain: dict,
         }
         return out
 
+    if obstacle == "missing":
+        # A spec the model prices on was left out, so the estimate is an average
+        # over whatever that spec could have been. The gap to it is not evidence.
+        named = _names(in_domain["missing"])
+        out["judgment"] = {
+            **part,
+            "decision": _lower(part["decision"], "compare_only"),
+            "say_to_user": (
+                f"I can't say whether {money(quote)} is fair: no value was given "
+                f"for {named}, which this model prices on, so the {money(estimate)} "
+                "it points to is an average over every possibility. "
+                f"Send {named} and ask again."
+            ),
+            "next_step": f"Ask the user for {named}, then check the quote again.",
+            "never_say": ["The supplier is overcharging.", "You will save this much."],
+        }
+        return out
     side = "above" if gap >= 0 else "below"
-    head = f"{money(quote)} is {abs(pct):.0f}% {side} the {money(estimate)} your history points to."
+    head = f"{money(quote)} is {abs(pct):.0f}% {side} the {money(estimate)} "
+    head += (
+        "that similar parts point to, leaving out your own purchases of this exact part."
+        if without_this_part else "your history points to."
+    )
+    if with_this_part is not None:
+        head += (
+            f" What you paid for it yourself points to about {money(with_this_part)}, so "
+            "this part costs something else than its specs explain."
+        )
+        part = {**part, "decision": _lower(part["decision"], "compare_only")}
     evidence = ""
     if out["this_far"] is not None:
         evidence = (
@@ -377,25 +471,6 @@ def judge_quote(quote, estimate, part: dict, ratios, *, in_domain: dict,
             "Get a second quote.",
         ),
     }[position]
-    gaps = [m for m in in_domain.get("missing") or []]
-    if gaps and position in ("unusually_high", "unusually_low", "high_side", "low_side"):
-        # A spec the model prices on was left out, so the estimate is an average
-        # over whatever that spec could have been. The gap to it is not evidence.
-        named = ", ".join(f"'{m}'" for m in gaps)
-        out["position"] = position = "cannot_judge"
-        out["judgment"] = {
-            **part,
-            "decision": _lower(part["decision"], "compare_only"),
-            "say_to_user": (
-                f"I can't say whether {money(quote)} is fair: no value was given "
-                f"for {named}, which this model prices on, so the {money(estimate)} "
-                "it points to is an average over every possibility. "
-                f"Send {named} and ask again."
-            ),
-            "next_step": f"Ask the user for {named}, then check the quote again.",
-            "never_say": ["The supplier is overcharging.", "You will save this much."],
-        }
-        return out
     strong = part["decision"] in ("benchmark", "negotiate")
     if not strong and position in ("unusually_high", "high_side", "in_line",
                                    "low_side", "unusually_low"):
@@ -449,7 +524,7 @@ def judge_change(summary: dict, changes: dict, in_domain: dict, thin=(),
     if thin:
         decision = "get_quote"
     what = ", ".join(
-        f"{name} from {_shown(c['from'])} to {_shown(c['to'])}" for name, c in changes.items()
+        f"{plain(name)} from {_shown(c['from'])} to {_shown(c['to'])}" for name, c in changes.items()
     )
     if in_domain["status"] == "out_of_domain":
         named = "; ".join(i["detail"] for i in in_domain["issues"][:3])
@@ -489,7 +564,7 @@ def _shown(value) -> str:
     "not given", never as "nan"."""
     if value is None or (isinstance(value, float) and not math.isfinite(value)):
         return "not given"
-    return f"{value:g}" if isinstance(value, float) else str(value)
+    return f"{value:g}" if isinstance(value, float) else plain(value)
 
 
 def _given(value) -> bool:
@@ -507,7 +582,7 @@ def drivers_sentence(drivers: list, start: float, estimate: float, in_domain: di
         named = "; ".join(i["detail"] for i in in_domain["issues"][:3])
         return f"I can't explain this price from your history: {named}."
     parts = [
-        f"{d['driver']} ({_shown(d['value'])}) "
+        f"{plain(d['driver'])} ({_shown(d['value'])}) "
         f"{'adds' if d['effect_pct'] > 0 else 'takes off'} {abs(d['effect_pct']):.0f}%"
         for d in drivers if abs(d["effect_pct"]) >= 1 and _given(d.get("value"))
     ]
@@ -534,9 +609,9 @@ def questions_for_supplier(explanation, features: dict, n: int = 3) -> list[str]
     )[:n]
     raising = [(v, name) for v, name in raising if _given(features.get(name))]
     out = [
-        f"'{name}' ({_shown(features.get(name))}) is what raises the price most "
+        f"'{plain(name)}' ({_shown(features.get(name))}) is what raises the price most "
         "here. What would a cheaper alternative cost?" if i == 0 else
-        f"How much of the price is due to '{name}' ({_shown(features.get(name))})?"
+        f"How much of the price is due to '{plain(name)}' ({_shown(features.get(name))})?"
         for i, (_, name) in enumerate(raising)
     ]
     return out + ["What does the price include: tooling, freight, packaging, payment terms?"]

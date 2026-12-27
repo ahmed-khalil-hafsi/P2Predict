@@ -15,7 +15,7 @@
 [![CI](https://github.com/ahmed-khalil-hafsi/P2Predict/actions/workflows/p2predict_train.yml/badge.svg)](https://github.com/ahmed-khalil-hafsi/P2Predict/actions/workflows/p2predict_train.yml) &nbsp;
 [![Install: Linux · macOS · Windows](https://github.com/ahmed-khalil-hafsi/P2Predict/actions/workflows/install_smoke.yml/badge.svg)](https://github.com/ahmed-khalil-hafsi/P2Predict/actions/workflows/install_smoke.yml)
 
-![P2Predict MCP Demo](./documentation/p2predict_mcp_demo.gif)
+![P2Predict MCP Demo](https://raw.githubusercontent.com/ahmed-khalil-hafsi/P2Predict/main/documentation/p2predict_mcp_demo.gif)
 
 **Set up in one command:**
 
@@ -123,7 +123,7 @@ Give the agent the specs and the supplier's price. P2Predict compares the gap wi
 
 Most tools hand you a number and walk away. P2Predict hands you the number **and tells you how confident to be in it**, per part, in dollars. That honesty is the whole point: a confident-but-wrong benchmark loses you credibility the moment a supplier checks it.
 
-![Honest confidence ranges, per part](./documentation/charts/confidence-range.svg)
+![Honest confidence ranges, per part](https://raw.githubusercontent.com/ahmed-khalil-hafsi/P2Predict/main/documentation/charts/confidence-range.svg)
 
 Three real parts, three different confidence ranges. The model is tight on the part it knows well and openly uncertain on the ones it doesn't. A narrow range means negotiate hard. A wide one means get a quote first. Your category manager always knows which.
 
@@ -133,23 +133,23 @@ Three real parts, three different confidence ranges. The model is tight on the p
 
 ## See what actually drives the price
 
-Point P2Predict at a category and it shows you the levers. These charts come straight out of the [Battery Management ICs case study](case-studies/battery-management-ics/), built on public catalog data anyone can reproduce.
+Point P2Predict at a category and it shows you the levers. These charts come straight out of the [Battery Management ICs case study](https://github.com/ahmed-khalil-hafsi/P2Predict/tree/main/case-studies/battery-management-ics/), built on public catalog data anyone can reproduce.
 
 **Supplier choice is the biggest lever on the board.** Same single-cell chip, identical spec, sorted by who makes it:
 
-![Supplier premium on an identical part](./documentation/charts/supplier-premium.svg)
+![Supplier premium on an identical part](https://raw.githubusercontent.com/ahmed-khalil-hafsi/P2Predict/main/documentation/charts/supplier-premium.svg)
 
 The premium supplier is priced at roughly four times the value option for the same part. That is a number you take into a negotiation, backed by your own data.
 
 **Every estimate breaks down spec by spec.** Ask why a part is priced the way it is and you get the full breakdown:
 
-![Per-feature dollar breakdown for one part](./case-studies/battery-management-ics/assets/ev_bms_attribution.png)
+![Per-feature dollar breakdown for one part](https://raw.githubusercontent.com/ahmed-khalil-hafsi/P2Predict/main/case-studies/battery-management-ics/assets/ev_bms_attribution.png)
 
 Package size, supplier premium, multi-cell architecture: each one in dollars, each one adding up exactly to the predicted price. This is what lets your category manager say *"I know what I'm paying for, and here's the line I want to cut."*
 
 **Complexity is priced, not assumed.** Every package pin on this same chip adds cost, monotonically, from $2.31 at 8 pins to $4.88 at 48 pins:
 
-![Package complexity priced by pin count](./documentation/charts/pin-count-curve.svg)
+![Package complexity priced by pin count](https://raw.githubusercontent.com/ahmed-khalil-hafsi/P2Predict/main/documentation/charts/pin-count-curve.svg)
 
 And on the 30 parts held back from training, entirely unseen by the model, predictions land within roughly 16% of the actual price half the time, and within 73% nine times in ten. That's the model showing its work on parts it never saw, not asking you to trust it blind.
 
@@ -169,9 +169,9 @@ It complements should-cost tools, it does not replace them. Bottom-up should-cos
 
 Three worked case studies, each reproducible end to end on data anyone can download:
 
-- **[Battery Management ICs](case-studies/battery-management-ics/):** the closest thing to a real procurement job. A small, realistic parts slice, a supplier-premium lever you can quote, and an honest read on where the model is strong and where it needs a real quote.
-- **[Used vehicles](case-studies/used-cars/):** the easy-to-follow walkthrough on prices that span orders of magnitude.
-- **[Aerospace fasteners](case-studies/aerospace-fasteners/):** the honesty story. How P2Predict shows you when the data itself sets the limit, so you stop chasing accuracy the data can't give.
+- **[Battery Management ICs](https://github.com/ahmed-khalil-hafsi/P2Predict/tree/main/case-studies/battery-management-ics/):** the closest thing to a real procurement job. A small, realistic parts slice, a supplier-premium lever you can quote, and an honest read on where the model is strong and where it needs a real quote.
+- **[Used vehicles](https://github.com/ahmed-khalil-hafsi/P2Predict/tree/main/case-studies/used-cars/):** the easy-to-follow walkthrough on prices that span orders of magnitude.
+- **[Aerospace fasteners](https://github.com/ahmed-khalil-hafsi/P2Predict/tree/main/case-studies/aerospace-fasteners/):** the honesty story. How P2Predict shows you when the data itself sets the limit, so you stop chasing accuracy the data can't give.
 
 Each one leads with results, shows where to trust them, and points to exactly where every number comes from.
 
@@ -199,7 +199,7 @@ Because a closed tool only ever does what its vendor decided to ship. Source-ava
 It started in 2023 as a project in my free time, weekends and sporadic evenings. See below for the background it draws on.
 
 **Who do I talk to about rolling this out for my team?**
-Nobody, really: it installs with one pip command and runs on your own data in a few minutes. Start with [INSTALL.md](INSTALL.md) and [TECHNICAL.md](TECHNICAL.md). If you'd still like a hand, want a commercial license, or want to share a dataset for a future case study, reach out at [ahmedhafsi.com/contact](https://ahmedhafsi.com/contact). Happy to help.
+Nobody, really: it installs with one pip command and runs on your own data in a few minutes. Start with [INSTALL.md](https://github.com/ahmed-khalil-hafsi/P2Predict/blob/main/INSTALL.md) and [TECHNICAL.md](https://github.com/ahmed-khalil-hafsi/P2Predict/blob/main/TECHNICAL.md). If you'd still like a hand, want a commercial license, or want to share a dataset for a future case study, reach out at [ahmedhafsi.com/contact](https://ahmedhafsi.com/contact). Happy to help.
 
 ## Who built it
 
@@ -220,8 +220,8 @@ P2Predict comes out of that work: the tools a procurement team actually needs to
 
 ## Try it / set it up
 
-- **Set it up with your agent:** see **[INSTALL.md](INSTALL.md)** to install, connect your AI assistant, and point it at your data.
-- **How it works under the hood:** the models, the math, the full reference live in **[TECHNICAL.md](TECHNICAL.md)**.
+- **Set it up with your agent:** see **[INSTALL.md](https://github.com/ahmed-khalil-hafsi/P2Predict/blob/main/INSTALL.md)** to install, connect your AI assistant, and point it at your data.
+- **How it works under the hood:** the models, the math, the full reference live in **[TECHNICAL.md](https://github.com/ahmed-khalil-hafsi/P2Predict/blob/main/TECHNICAL.md)**.
 
 ## Related
 
@@ -229,7 +229,7 @@ P2Predict comes out of that work: the tools a procurement team actually needs to
 
 ## Licensing
 
-Source-available under the [PolyForm Noncommercial License 1.0.0, with an additional grant of permission for internal company use](LICENSE).
+Source-available under the [PolyForm Noncommercial License 1.0.0, with an additional grant of permission for internal company use](https://github.com/ahmed-khalil-hafsi/P2Predict/blob/main/LICENSE).
 
 - **Free for internal use, including for-profit companies.** Any organization may use P2Predict internally for its own operations, procurement, and benchmarking at no cost. You do not need to buy anything, ask permission, or talk to anyone.
 - **A commercial license is only required if you** (1) provide consulting, advisory, or procurement services to third-party clients using P2Predict, or (2) embed or integrate it into a paid product or service.

@@ -1,6 +1,7 @@
 import datetime
 import os
 import sys
+from pathlib import Path
 
 # Check for --json *before* starting any module-level Halo spinner or
 # Rich output — under JSON mode stdout must be exclusively the response
@@ -10,7 +11,10 @@ _JSON_MODE_FROM_ARGV = "--json" in sys.argv
 
 from halo import Halo
 
-if not _JSON_MODE_FROM_ARGV:
+# In a file or a pipe the spinner is noise, and on Windows it crashed.
+_CAN_SPIN = bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+if not _JSON_MODE_FROM_ARGV and _CAN_SPIN:
     spinner = Halo(text="Loading P2Predict", spinner="pong")
     spinner.start()
 else:
@@ -25,7 +29,7 @@ from rich.prompt import Prompt
 
 from p2predict import plotting
 from p2predict.cmdline_io import print_feature_stats, print_feature_weights, print_logo
-from p2predict.json_output import JSON_SCHEMA_VERSION, emit, emit_error
+from p2predict.json_output import JSON_SCHEMA_VERSION, JsonErrorCommand, emit, emit_error
 from p2predict.engine import ENGINES, fit_price_model, spec_limit
 from p2predict.model_evals import evaluate_estimates
 from p2predict.outliers import (
@@ -41,9 +45,19 @@ from p2predict.feature_selection import (
     find_no_variation_features,
     get_most_predictable_features,
 )
-from p2predict.prepare_data import Get_Column_Types
+from p2predict.prepare_data import (
+    Get_Column_Types,
+    read_dates,
+    rows_with_a_price,
+    zero_price_note,
+)
 from p2predict.quality import bias_assessment, build_quality_report, r2_quality_label
-from p2predict.trained_model_io import SaveModel, load_csv_file
+from p2predict.trained_model_io import (
+    SaveModel,
+    load_csv_file,
+    safe_filename_part,
+    save_new_model,
+)
 from p2predict.training import ALGORITHMS
 from p2predict.ui_console import print_dataframe
 
@@ -106,9 +120,13 @@ def _feature_outlier_summary_block(summary: dict) -> dict:
     }
 
 
-@click.command()
+class _TrainCommand(JsonErrorCommand):
+    json_name = "train"
+
+
+@click.command(cls=_TrainCommand)
 @click.version_option(package_name="p2predict", message="%(prog)s %(version)s")
-@click.option("-i", "--input", type=click.Path(exists=True), default=None,
+@click.option("-i", "--input", type=click.Path(exists=True, dir_okay=False), default=None,
               help="Path to the CSV file containing the training dataset.")
 @click.option("-t", "--target",
               help='Name of the feature to predict (e.g., "Price").')
@@ -122,7 +140,7 @@ def _feature_outlier_summary_block(summary: dict) -> dict:
                    "models and checks itself on every part. 'search' picks one "
                    "algorithm and checks it on a fifth of the parts (the "
                    "original engine). 'auto' uses the blend unless there is a "
-                   "--time-column, a price at or below zero, --log-target off, or a "
+                   "--time-column, --log-target off, or a "
                    "very small or very large file.")
 @click.option("-v", "--verbose", is_flag=True, default=None,
               help="Enable verbose output.")
@@ -164,8 +182,9 @@ def _feature_outlier_summary_block(summary: dict) -> dict:
                    "(the prior behaviour). 'on' = always wrap (the right default for "
                    "multiplicative quantities like prices/costs/weights, regardless of "
                    "sample skew — keeps conformal intervals strictly positive and SHAP "
-                   "factors multiplicative). 'off' = never wrap. 'on' aborts cleanly "
-                   "if any training target is non-positive.")
+                   "factors multiplicative). 'off' = never wrap, for a target such as a "
+                   "margin that can be zero or negative; otherwise rows priced at "
+                   "zero or less are left out as having no price.")
 @click.option("--report", "report", type=click.Path(), default=None,
               help="Write the procurement-style PDF model-quality report to PATH "
                    "after training. Works in both auto and expert mode, and with "
@@ -237,6 +256,9 @@ def train(input, target, expert, algorithm, engine, verbose, interactive, traini
                 _abort(json_mode, console, "missing_features",
                        "You must provide --training_features in expert mode (or use -c).")
 
+    if report and not Path(report).expanduser().parent.is_dir():
+        _abort(json_mode, console, "bad_output_path",
+               f"there is no folder for the report '{report}'.")
     data = load_csv_file(input)
     rows_loaded = int(data.shape[0])
 
@@ -254,15 +276,17 @@ def train(input, target, expert, algorithm, engine, verbose, interactive, traini
             _abort(json_mode, console, "missing_target",
                    "A target feature is required.")
 
+    if time_column is not None and time_column == target:
+        _abort(json_mode, console, "bad_time_column",
+               "--time-column and --target can't be the same column.")
     if time_column is not None and time_column not in data.columns:
         _abort(json_mode, console, "bad_time_column",
                f"--time-column '{time_column}' not found in CSV.")
     if time_column is not None:
         try:
-            data[time_column] = pd.to_datetime(data[time_column])
-        except Exception as exc:
-            _abort(json_mode, console, "bad_time_column",
-                   f"could not parse --time-column '{time_column}': {exc}")
+            data[time_column] = read_dates(data[time_column], time_column)
+        except ValueError as exc:
+            _abort(json_mode, console, "bad_time_column", str(exc))
         warnings.append(TIME_SERIES_INTERVAL_WARNING)
         if not json_mode:
             console.print(
@@ -281,12 +305,20 @@ def train(input, target, expert, algorithm, engine, verbose, interactive, traini
     # XGBoost handles them natively and the random_forest/ridge preprocessors
     # impute (see build_preprocessor). This replaces the old blanket
     # df.dropna() at CSV load, which silently discarded ~half the catalogue.
-    rows_before_target_drop = int(data.shape[0])
-    data = data[data[target].notna()]
-    rows_dropped_target_na = rows_before_target_drop - int(data.shape[0])
+    rows_dropped_target_na = int(data[target].isna().sum())
+    try:
+        data, not_a_price = rows_with_a_price(data, target, log_target_mode)
+    except ValueError as exc:
+        _abort(json_mode, console, "bad_target", str(exc))
     if data.empty:
         _abort(json_mode, console, "all_target_na",
-               f"every row has a missing value in target column '{target}'.")
+               f"every row has a missing value in target column '{target}', or a "
+               "price of zero or less.")
+    if not_a_price:
+        note = zero_price_note(target, not_a_price)
+        warnings.append(note)
+        if not json_mode:
+            console.print(note, style="bold yellow")
     if rows_dropped_target_na > 0 and not json_mode:
         console.print(
             f"Dropped {rows_dropped_target_na} row(s) with a missing "
@@ -492,12 +524,13 @@ def train(input, target, expert, algorithm, engine, verbose, interactive, traini
             _abort(json_mode, console, "training_failed", str(e))
 
     spinner = None
-    if not json_mode:
+    if not json_mode and _CAN_SPIN:
         spinner = Halo(text=f"Training ({engine}, budget={budget})...", spinner="pong")
         spinner.start()
     fitted = fit(tune if expert else None)
     if spinner is not None:
         spinner.stop()
+    if not json_mode:
         if expert:
             print_feature_weights(fitted.importances or [])
         elif fitted.algorithm == "blend":
@@ -508,7 +541,7 @@ def train(input, target, expert, algorithm, engine, verbose, interactive, traini
             console.print(f"Selected best algorithm: [bold]{fitted.algorithm}[/bold]")
             for name, score in fitted.scores.items():
                 console.print(f"  {name}: CV R² = {round(score, 3)}")
-        spinner.succeed("Training finished.")
+        console.print("Training finished.", style="green")
         print("")
 
     mae, r2, p_value, rmse = evaluate_estimates(
@@ -618,9 +651,10 @@ def train(input, target, expert, algorithm, engine, verbose, interactive, traini
             saved_model_path = model_name
     else:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        model_name = f"models/{algorithm}_{target}_{timestamp}.model"
-        SaveModel(model_metadata, model_name)
-        saved_model_path = model_name
+        stem = f"{algorithm}_{safe_filename_part(target)}_{timestamp}"
+        saved_model_path = model_name = save_new_model(
+            model_metadata, Path("models"), stem
+        ).as_posix()
         if not json_mode:
             console.print(f"Model saved to {model_name}", style="bold green")
 
