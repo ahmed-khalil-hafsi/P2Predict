@@ -85,12 +85,34 @@ def test_likely_ranges_hold_on_parts_nobody_showed_the_model(blend_model):
     (np.ones(100), {"log_target_mode": "off"}, "search"),
     (np.r_[0.0, np.ones(100)], {}, "search"),
     (np.ones(10), {}, "search"),
-    (np.ones(5000), {}, "search"),
-    (np.ones(5000), {"engine": "blend"}, "blend"),
+    (np.ones(40_000), {}, "blend"),
+    (np.ones(40_001), {}, "search"),
+    (np.ones(40_001), {"engine": "blend"}, "blend"),
     (np.ones(100), {"engine": "ridge"}, "ridge"),
 ])
 def test_when_the_blend_is_used(y, options, expected):
     assert choose_engine(y, **options) == expected
+
+
+def test_a_large_file_gets_coarser_trees_and_a_small_model_file(tmp_path):
+    """At this size the settings for small files made a file of about 100 MB."""
+    fitted = fit_price_model(make_priced_parts(4_000), SPECS, "Price")
+    assert fitted.algorithm == "blend" and fitted.check_method == "cross_checked"
+    path = tmp_path / "m.model"
+    joblib.dump(fitted.metadata(), path)
+    assert path.stat().st_size < 20e6
+    off = np.abs(fitted.checked_estimate / fitted.checked_actual - 1)
+    assert np.median(off) < 0.08          # the noise in these prices is 8%
+
+
+@pytest.mark.parametrize("n_rows, trees, smallest_leaf", [
+    (300, 300, 2), (3_000, 300, 2), (3_001, 150, 6), (40_000, 150, 80),
+])
+def test_small_files_keep_the_settings_they_were_tested_with(n_rows, trees, smallest_leaf):
+    from p2predict.blend import _member
+
+    forest = _member("extra_trees", ["Weight"], [], False, n_rows).named_steps["model"]
+    assert (forest.n_estimators, forest.min_samples_leaf) == (trees, smallest_leaf)
 
 
 def test_asking_for_the_blend_where_it_cannot_work_says_why():

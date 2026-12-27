@@ -148,7 +148,7 @@ Blending was declined in September 2026 for lack of evidence, with a gate to pas
 
 The judgment layer moves the decision "what may a buyer do with this number?" out of the agent's prompt and into tested code, and adds `check_quote`, `find_overpriced` and `find_similar_purchases`.
 
-**Still open:** a date-aware blend for `--time-column`, smaller model files above 3,000 parts, and narrower ranges for specs that were bought before (they currently get the wider range of a new part).
+**Still open:** a date-aware blend for `--time-column` and narrower ranges for specs that were bought before (they currently get the wider range of a new part).
 
 ---
 

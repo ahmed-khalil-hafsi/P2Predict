@@ -35,9 +35,9 @@ ENGINES = ("auto", "blend", "search", *ALGORITHMS)
 
 # Fewer rows than this and a fold holds one or two parts.
 BLEND_MIN_ROWS = 20
-# Beyond this the lead shrinks to a tie by 10,000 rows, and forests grown on every row
-# make very large model files. Measured in research/blend_engine.md.
-BLEND_MAX_ROWS = 3_000
+# The blend was more accurate at every size tried up to 43,000 parts; beyond that
+# nothing shows it is. Measured in research/blend_engine.md.
+BLEND_MAX_ROWS = 40_000
 BLEND_MAX_SPECS = 10
 
 

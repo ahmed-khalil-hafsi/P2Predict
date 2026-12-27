@@ -87,11 +87,52 @@ only 82% and 88% of the time against a promised 90%, because 6 and 12
 calibration points cannot pin a quantile. The blend's hold 92% and 95%. A range
 that is honest about a 30-part catalogue has to be wide.
 
+## From 3,000 to 40,000 parts
+
+With the settings for small files the lead faded by 10,000 parts and a model file
+reached 263 MB, because each of 300 forest trees was allowed to split down to two
+parts. Above 3,000 parts the blend therefore uses 150 trees with at least
+`rows / 500` parts per leaf, and boosting with 400 trees of depth 6 instead of
+300 of depth 4. At 3,000 parts and below nothing changed.
+
+These settings were tried on Diamonds, Computers and the two case-study samples
+first, and not adjusted afterwards. The four OpenML price lists (King County,
+Miami, California, Brazil) were first used after that. Three repeats per row, 2,000
+unseen parts each (fewer where the file runs out), timed on 4 cores:
+
+| Price list | Trained on | Typically off by, old | Typically off by, blend | Error change | 90% range holds, old | 90% range holds, blend | Training | Blend file |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Used cars (sample) | 4,000 | 22.6% | 20.3% | **−9.0%** | 90.9% | 90.4% | 14 → 5 s | 13 MB |
+| Heavy equipment (sample) | 4,000 | 21.5% | 21.2% | **−1.9%** | 89.9% | 90.2% | 13 → 5 s | 12 MB |
+| Computers | 5,007 | 4.9% | 3.9% | **−19.1%** | 91.0% | 92.1% | 10 → 4 s | 2 MB |
+| Diamonds | 5,000 | 7.1% | 6.3% | **−13.6%** | 89.0% | 90.9% | 16 → 3 s | 6 MB |
+| Diamonds | 10,000 | 6.1% | 5.4% | **−10.0%** | 91.5% | 91.4% | 23 → 4 s | 3 MB |
+| Diamonds | 43,152 | 5.1% | 4.7% | **−7.8%** | 89.6% | 89.9% | 88 → 13 s | 5 MB |
+| King County homes | 5,000 | 10.3% | 9.2% | **−11.6%** | 89.7% | 91.2% | 15 → 4 s | 5 MB |
+| King County homes | 10,000 | 10.1% | 9.0% | **−10.3%** | 90.0% | 90.1% | 28 → 6 s | 3 MB |
+| King County homes | 17,290 | 10.0% | 8.8% | **−7.8%** | 89.7% | 89.4% | 40 → 8 s | 3 MB |
+| Miami homes | 5,000 | 10.0% | 8.4% | **−14.8%** | 90.2% | 90.4% | 16 → 4 s | 9 MB |
+| Miami homes | 11,145 | 9.6% | 7.5% | **−18.6%** | 90.1% | 89.9% | 29 → 6 s | 3 MB |
+| California districts | 5,000 | 13.6% | 12.6% | **−4.4%** | 89.9% | 89.2% | 16 → 3 s | 2 MB |
+| California districts | 10,000 | 12.4% | 11.4% | **−4.8%** | 89.9% | 90.6% | 29 → 4 s | 3 MB |
+| California districts | 16,512 | 11.6% | 10.8% | **−4.4%** | 90.6% | 90.9% | 46 → 6 s | 3 MB |
+| Brazil rents | 5,000 | 25.6% | 24.3% | **−5.5%** | 90.8% | 91.2% | 13 → 4 s | 13 MB |
+| Brazil rents | 8,553 | 26.1% | 24.2% | **−6.8%** | 90.5% | 90.5% | 18 → 7 s | 13 MB |
+
+**48 comparisons, the blend better in all of them, 9.4% less error on average**
+(8.9% on the four lists not used to choose the settings). The closest was 0.2%,
+on heavy equipment. The lead comes partly from picking up to ten specs where the
+search picks six, and it narrows as files grow. Four of the eight lists are homes
+or districts, not purchased parts: large public price lists of parts are rare.
+
+Reproduce with [`blend_large_files.py`](blend_large_files.py); every run is in
+[`blend_large_files_results.csv`](blend_large_files_results.csv).
+
 ## Where it does not help, and what it costs
 
-- **Over ~3,000 parts** the lead shrinks to roughly nothing and the model files
-  grow (hundreds of MB at 10,000 rows, because every member keeps its trees).
-  `auto` therefore uses the search engine above `BLEND_MAX_ROWS = 3,000`.
+- **Over 40,000 parts** (`BLEND_MAX_ROWS`) `auto` uses the search engine. The
+  largest file measured here trains on 43,152 parts; nothing shows the blend is
+  better beyond that.
 - **With `--time-column`** the blend does not run: its folds are random, which
   would leak future prices into a model meant to be tested on the past.
 - **With prices at or below zero, or `--log-target off`** it does not run
@@ -126,7 +167,7 @@ one is answered differently from how it was written:
 ## Still open
 
 - A date-aware blend, so `--time-column` is not left on the old engine.
-- Smaller artifacts above 3,000 rows (the members' trees dominate the file).
+- Files above 40,000 rows.
 - Narrower ranges for specs that were bought before. A repeat purchase is
   currently given the same interval as a part the model has never seen, which
   is conservative in the direction that costs the user nothing.
