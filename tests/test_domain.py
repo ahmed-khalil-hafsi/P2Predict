@@ -111,9 +111,11 @@ def test_an_approximate_domain_says_so():
 def test_unknown_features_and_bad_values_do_not_crash():
     d = _domain()
     assert domain.check_part({"not_a_feature": 5}, d)["status"] == "in_domain"
-    assert domain.check_part({"mass_kg": None}, d)["status"] == "in_domain"
-    assert domain.check_part({"mass_kg": "heavy"}, d)["status"] == "in_domain"
-    assert domain.check_part({"mass_kg": float("nan")}, d)["status"] == "in_domain"
+    assert domain.check_part({"mass_kg": None}, d)["status"] == "unknown"
+    assert domain.check_part({"mass_kg": "heavy"}, d)["status"] == "unknown"
+    assert domain.check_part({"mass_kg": float("nan")}, d)["status"] == "unknown"
+    assert domain.check_part({"mass_kg": "  "}, d)["status"] == "unknown"
+    assert domain.check_part({"notes": ""}, d)["status"] == "in_domain"
     assert domain.check_part({}, d)["status"] == "in_domain"
 
 
@@ -189,3 +191,23 @@ def test_say_to_user_is_jargon_free():
         low = r["say_to_user"].lower()
         for term in banned:
             assert term not in low, f"jargon {term!r} in: {r['say_to_user']!r}"
+
+
+# --- blank specs -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("blank", [None, float("nan"), ""])
+def test_a_blank_spec_is_never_a_clean_bill(blank):
+    d = _domain(numeric={"Weight": {"min": 1, "max": 10}}, categorical={"Region": ["EU", "CN"]})
+    for part in ({"Weight": blank, "Region": "EU"}, {"Weight": 5, "Region": blank}):
+        result = domain.check_part(part, d)
+        assert result["status"] == "unknown"
+        assert len(result["missing"]) == 1
+        assert result["missing"][0] in result["say_to_user"]
+
+
+def test_an_out_of_range_spec_outranks_a_blank_one():
+    d = _domain(numeric={"Weight": {"min": 1, "max": 10}}, categorical={"Region": ["EU"]})
+    result = domain.check_part({"Weight": 900, "Region": None}, d)
+    assert result["status"] == "out_of_domain"
+    assert "Region" in result["say_to_user"]

@@ -1,5 +1,7 @@
+import joblib
 import numpy as np
 from scipy.stats import loguniform, randint, skew
+from sklearn.base import clone
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.experimental import enable_halving_search_cv  # noqa: F401
@@ -160,9 +162,32 @@ def build_pipeline(algorithm, numerical_cols, categorical_cols, log_target=False
 from p2predict.model_utils import inner_pipeline as _inner_pipeline
 
 
+# Up to here, one thread per core in every fit is mostly overhead. On bigger
+# files the fits are long enough to use them: measured on 4 cores, limiting
+# threads won at 3,000 rows, tied at 10,000 and lost at 30,000.
+MAX_ROWS_TO_LIMIT_THREADS = 5_000
+
+
+def _threads_per_fit(n_folds, n_cores):
+    """Threads for each fit inside the search. The last rung is the expensive
+    one (all rows) and has the fewest fits: two finalists times the folds."""
+    return max(1, -(-n_cores // (2 * n_folds)))
+
+
 def _tune(pipeline, X_train, y_train, algorithm, budget, log_target, time_aware=False):
     bp = _budget_params(budget, time_aware=time_aware)
     params = _prefix_params(_search_space(algorithm, budget), log_target)
+    # The search runs its fits in parallel already. Letting every forest or
+    # booster also start a thread per core made the cores fight each other, so
+    # on small files each fit gets just enough threads to fill the machine.
+    # Same models, sooner.
+    threads = "regressor__model__n_jobs" if log_target else "model__n_jobs"
+    has_threads = threads in pipeline.get_params()
+    if has_threads and len(X_train) <= MAX_ROWS_TO_LIMIT_THREADS:
+        n_folds = bp["cv"] if isinstance(bp["cv"], int) else bp["cv"].get_n_splits()
+        pipeline = clone(pipeline).set_params(
+            **{threads: _threads_per_fit(n_folds, joblib.cpu_count())}
+        )
     search = HalvingRandomSearchCV(
         pipeline,
         param_distributions=params,
@@ -178,10 +203,14 @@ def _tune(pipeline, X_train, y_train, algorithm, budget, log_target, time_aware=
         scoring=_scoring_for(log_target),
         random_state=0,
         n_jobs=-1,
-        refit=True,
+        refit=False,
     )
     search.fit(X_train, y_train)
-    return search.best_estimator_, search.best_score_
+    best = clone(pipeline).set_params(**search.best_params_)
+    if has_threads:
+        best.set_params(**{threads: -1})
+    best.fit(X_train, y_train)
+    return best, search.best_score_
 
 
 def auto_train(

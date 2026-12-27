@@ -1,4 +1,6 @@
+import pytest
 import numpy as np
+from sklearn.base import clone
 import pandas as pd
 from sklearn.experimental import enable_halving_search_cv  # noqa: F401
 from sklearn.model_selection import HalvingRandomSearchCV
@@ -6,8 +8,10 @@ from sklearn.model_selection import HalvingRandomSearchCV
 from p2predict.prepare_data import prepare_data
 from p2predict.training import (
     ALGORITHMS,
+    _inner_pipeline,
     _log_space_r2,
     _scoring_for,
+    _threads_per_fit,
     _tune,
     auto_train,
     build_pipeline,
@@ -265,3 +269,54 @@ def test_linear_importance_is_not_inflated_by_a_many_category_noise_column(
     assert importances["Noise"] / total < 0.15
     assert importances["Weight"] > importances["Noise"]
     assert max(importances, key=importances.get) == "Weight"
+
+
+def test_tuning_returns_the_winner_refit_on_every_core(tiny_parts, monkeypatch):
+    # Candidates get a few threads each inside the parallel search. What comes
+    # back must be the winning candidate, ready to predict on every core.
+    import p2predict.training as training
+
+    searches = []
+
+    class Spy(training.HalvingRandomSearchCV):
+        def fit(self, X, y):
+            searches.append(self)
+            return super().fit(X, y)
+
+    monkeypatch.setattr(training, "HalvingRandomSearchCV", Spy)
+    monkeypatch.setattr(training, "_threads_per_fit", lambda folds, cores: 3)
+    X, y = tiny_parts[["Weight", "Region"]], tiny_parts["Price"]
+    for log_target in (False, True):
+        pipeline = build_pipeline("xgboost", ["Weight"], ["Region"], log_target=log_target)
+        best, _ = _tune(pipeline, X, y, "xgboost", "fast", log_target)
+        search = searches[-1]
+
+        def model_params(p):
+            p = p.regressor if hasattr(p, "regressor") else p
+            return p.named_steps["model"].get_params()
+
+        assert model_params(search.estimator)["n_jobs"] == 3
+        assert _inner_pipeline(best).named_steps["model"].get_params()["n_jobs"] == -1
+        reference = clone(pipeline).set_params(**search.best_params_).fit(X, y)
+        np.testing.assert_allclose(best.predict(X), reference.predict(X), rtol=1e-6)
+
+
+def test_threads_per_fit_fills_the_machine_without_crowding_it():
+    assert _threads_per_fit(3, 1) == 1
+    assert _threads_per_fit(3, 4) == 1
+    assert _threads_per_fit(3, 12) == 2
+    assert _threads_per_fit(5, 64) == 7
+
+
+def test_big_files_keep_every_core_in_each_fit(tiny_parts, monkeypatch):
+    # Limiting threads was slower at 30,000 rows, so it must not reach them.
+    import p2predict.training as training
+
+    monkeypatch.setattr(training, "MAX_ROWS_TO_LIMIT_THREADS", len(tiny_parts) - 1)
+    monkeypatch.setattr(
+        training, "_threads_per_fit", lambda *a: pytest.fail("threads were limited")
+    )
+    X, y = tiny_parts[["Weight", "Region"]], tiny_parts["Price"]
+    pipeline = build_pipeline("xgboost", ["Weight"], ["Region"], log_target=False)
+    best, _ = _tune(pipeline, X, y, "xgboost", "fast", False)
+    assert best.named_steps["model"].get_params()["n_jobs"] == -1

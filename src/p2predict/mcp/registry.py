@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from p2predict.model_utils import extract_feature_info, inner_pipeline
 from p2predict.trained_model_io import LoadModel
 
+
+# Fitted models held in memory; each can be tens of megabytes.
+MAX_LOADED_MODELS = 5
 
 _PATH_UNSAFE = re.compile(r"[\\/\x00]+")
 
@@ -117,6 +121,14 @@ class ModelRegistry:
     def __init__(self, models_dir: Path):
         self.models_dir = Path(models_dir)
         self._cache: dict[str, dict] = {}
+        # File identity (mtime, size) each cached entry was read from, so a
+        # model deleted or replaced on disk is never served from memory.
+        self._stamps: dict[str, tuple[int, int]] = {}
+        # Listing only needs this summary, so it is kept for every model
+        # rather than re-reading all but the last few on each call.
+        self._infos: dict[str, tuple[tuple[int, int], ModelInfo]] = {}
+        # Tools run in worker threads. Reading a model happens outside the lock.
+        self._lock = threading.RLock()
 
     def _model_path(self, model_id: str) -> Path:
         """Resolve a model ID to its file, refusing anything outside models_dir.
@@ -144,35 +156,56 @@ class ModelRegistry:
         for path in sorted(self.models_dir.glob("*.model")):
             model_id = path.stem
             try:
-                loaded = self.load(model_id)
-                infos.append(_model_info_from_loaded(model_id, str(path), loaded))
+                infos.append(self.get_info(model_id))
             except Exception:
                 continue
         return infos
 
     def load(self, model_id: str) -> dict:
         """Load a model by ID, using cache if available."""
-        if model_id in self._cache:
-            return self._cache[model_id]
         path = self._model_path(model_id)
-        if not path.exists():
+        stamp = self._stamp(model_id, path)
+        with self._lock:
+            if model_id in self._cache and self._stamps.get(model_id) == stamp:
+                return self._cache[model_id]
+        loaded = LoadModel(str(path))
+        self._remember(model_id, stamp, loaded)
+        return loaded
+
+    def _stamp(self, model_id: str, path: Path) -> tuple[int, int]:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            with self._lock:
+                self._cache.pop(model_id, None)
+                self._stamps.pop(model_id, None)
+                self._infos.pop(model_id, None)
             raise FileNotFoundError(
                 f"No model '{model_id}' found in {self.models_dir}"
-            )
-        loaded = LoadModel(str(path))
-        self._cache[model_id] = loaded
-        if len(self._cache) > 5:
-            oldest = next(iter(self._cache))
-            del self._cache[oldest]
-        return loaded
+            ) from None
+        return st.st_mtime_ns, st.st_size
+
+    def _remember(self, model_id: str, stamp: tuple[int, int], loaded: dict) -> None:
+        with self._lock:
+            self._cache[model_id] = loaded
+            self._stamps[model_id] = stamp
+            if len(self._cache) > MAX_LOADED_MODELS:
+                oldest = next(iter(self._cache))
+                del self._cache[oldest]
+                del self._stamps[oldest]
 
     def get_info(self, model_id: str) -> ModelInfo:
         """Get detailed metadata for a single model."""
-        loaded = self.load(model_id)
-        path = str(self._model_path(model_id))
-        return _model_info_from_loaded(model_id, path, loaded)
+        path = self._model_path(model_id)
+        stamp = self._stamp(model_id, path)
+        known = self._infos.get(model_id)
+        if known is not None and known[0] == stamp:
+            return known[1]
+        info = _model_info_from_loaded(model_id, str(path), self.load(model_id))
+        self._infos[model_id] = (stamp, info)
+        return info
 
     def register(self, model_id: str, path: Path, loaded: dict) -> ModelInfo:
         """Add a newly trained model to the cache."""
-        self._cache[model_id] = loaded
+        self._remember(model_id, self._stamp(model_id, Path(path)), loaded)
         return _model_info_from_loaded(model_id, str(path), loaded)

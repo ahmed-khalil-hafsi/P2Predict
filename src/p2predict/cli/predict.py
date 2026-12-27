@@ -13,6 +13,7 @@ from rich.table import Table
 
 from p2predict.cmdline_io import print_logo
 from p2predict.explain import Explanation, explain_batch, explain_row, top_drivers
+from p2predict.input_checks import CsvReadError, read_parts_csv, write_parts_csv
 from p2predict.intervals import coverage_health, predict_interval
 from p2predict.json_output import JSON_SCHEMA_VERSION, emit, emit_error
 # NOTE: the JSON serializers (_interval_per_row, _explanation_to_dict,
@@ -545,11 +546,19 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
         "model": _model_block(model, loaded, target_name),
     }
 
+    def _inline_part(values: dict) -> pd.DataFrame:
+        try:
+            return _coerce_features(
+                pd.DataFrame([values]), feature_types, all_categories, strict=True
+            )
+        except ValueError as exc:
+            _abort(json_mode, console, "bad_input", str(exc))
+
     features_dict = {}
     if predict_using:
         response["mode"] = "inline"
         features_dict = dict(item.split(":") for item in predict_using.split(","))
-        features_df = _coerce_features(pd.DataFrame([features_dict]), feature_types)
+        features_df = _inline_part(features_dict)
         y = trained.predict(features_df)
         features_df["prediction"] = y
         if not json_mode:
@@ -585,6 +594,13 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
         if whatif_spec is not None:
             try:
                 changes = parse_changes(whatif_spec)
+                tidy = _coerce_features(
+                    pd.DataFrame([changes]), feature_types, all_categories
+                )
+                changes = {
+                    col: tidy.iloc[0][col] if feature_types.get(col) == "Categorical" else raw
+                    for col, raw in changes.items()
+                }
             except ValueError as exc:
                 _abort(json_mode, console, "bad_whatif", str(exc))
             try:
@@ -606,10 +622,28 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
 
     elif predict_file:
         response["mode"] = "batch"
-        features_df = pd.read_csv(predict_file)
-        features_df = _coerce_features(features_df, feature_types)
-        y = trained.predict(features_df)
-        features_df[target_name] = y
+        try:
+            features_df = read_parts_csv(predict_file, text_columns=all_categories)
+        except (CsvReadError, FileNotFoundError) as exc:
+            _abort(json_mode, console, "csv_read_error", str(exc))
+        csv_format = features_df.attrs["csv_format"]
+        absent = [f for f in loaded["features"] if f not in features_df.columns]
+        if absent:
+            _abort(json_mode, console, "missing_feature",
+                   f"the CSV has no column for {absent}. "
+                   f"This model needs {loaded['features']}.")
+        # The user's own cells are written back as they were; only the model
+        # sees the tidied-up copy.
+        X_batch = _coerce_features(
+            features_df[loaded["features"]].copy(), feature_types, all_categories
+        )
+        y = trained.predict(X_batch)
+        # A file that already has a price column holds what was really paid (or
+        # quoted). Never replace it with an estimate.
+        out_name = target_name
+        if target_name in features_df.columns:
+            out_name = f"{target_name}_predicted"
+        features_df[out_name] = y
 
         per_row = [
             {"input": features_df[loaded["features"]].iloc[i].to_dict(),
@@ -620,7 +654,7 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
 
         if interval_coverage is not None:
             intervals = predict_interval(
-                trained, features_df[loaded["features"]],
+                trained, X_batch,
                 calibration, coverage=interval_coverage / 100.0,
             )
             features_df[f"{target_name}_low"] = [ir.low for ir in intervals]
@@ -634,7 +668,7 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
             top1, top2, top3 = [], [], []
             per_row_explanations = []
             explanations = explain_batch(
-                trained, features_df[loaded["features"]], background
+                trained, X_batch, background
             )
             for ex in explanations:
                 per_row_explanations.append(_explanation_to_dict(ex))
@@ -656,9 +690,12 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
             features_df["top3_driver"] = top3
             response["explanation"] = per_row_explanations
 
-        features_df.to_csv(predict_file, index=False)
+        # Same separator and decimal mark it came with, so it still opens in
+        # the user's Excel.
+        write_parts_csv(features_df, predict_file, csv_format)
         response["batch"] = {
             "csv_path": str(predict_file), "n_rows": int(len(features_df)),
+            "prediction_column": out_name,
         }
         if not json_mode:
             console.print(Panel(Pretty(features_df), title="Prediction"))
@@ -683,7 +720,7 @@ def main(model, predict_using, predict_file, explain_flag, interval_coverage,
                        f"please enter a value for {feature}.")
             features_dict[feature] = value
 
-        features_df = _coerce_features(pd.DataFrame([features_dict]), feature_types)
+        features_df = _inline_part(features_dict)
         y = trained.predict(features_df)
         features_df["prediction"] = y
 

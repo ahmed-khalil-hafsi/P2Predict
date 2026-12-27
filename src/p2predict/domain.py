@@ -142,16 +142,26 @@ def check_part(features: dict, domain: dict) -> dict:
     ``issues`` naming which specs fell outside and by how much, and a
     plain-language ``say_to_user``.
 
-    ``unknown`` means the numeric ranges could not be established — not that
+    A spec left blank is listed in ``missing`` and also makes the status
+    ``unknown``: a part can't be vouched for on a value nobody gave.
+
+    ``unknown`` otherwise means the numeric ranges could not be established — not that
     the part looked fine. The two are different claims and collapsing them is
     how a part the model has never seen earns a confident answer.
     """
     issues = []
+    missing = []
 
     for feature, value in (features or {}).items():
         cats = domain.get("categorical", {}).get(feature)
+        rng = domain.get("numeric", {}).get(feature)
+        if cats is None and rng is None:
+            continue  # not a spec this model uses, such as a notes column
+        if is_missing(value):
+            missing.append(feature)
+            continue
         if cats is not None:
-            if value is not None and not _in_categories(value, cats):
+            if not _in_categories(value, cats):
                 issues.append({
                     "feature": feature,
                     "kind": "unseen_category",
@@ -162,14 +172,13 @@ def check_part(features: dict, domain: dict) -> dict:
                 })
             continue
 
-        rng = domain.get("numeric", {}).get(feature)
-        if rng is None:
-            continue
         try:
             v = float(value)
         except (TypeError, ValueError):
-            continue
+            v = float("nan")
         if not np.isfinite(v):
+            # "20 pins": the model gets a gap, not a number.
+            missing.append(feature)
             continue
         issue = _numeric_issue(feature, v, float(rng["min"]), float(rng["max"]))
         if issue:
@@ -178,17 +187,34 @@ def check_part(features: dict, domain: dict) -> dict:
     source = domain.get("numeric_source", "unknown")
     if issues:
         status = "out_of_domain"
-    elif source == "unknown":
+    elif source == "unknown" or missing:
         status = "unknown"
     else:
         status = "in_domain"
 
+    say = _say_to_user(status, issues, source)
+    if missing:
+        names = ", ".join(f"'{f}'" for f in missing)
+        gap = (
+            f"There is no usable value for {names}, so the model filled the gap with "
+            "its own assumption. Add it for a price you can rely on."
+        )
+        say = gap if status == "unknown" and source != "unknown" else f"{say} {gap}"
+
     return {
         "status": status,
         "issues": issues,
+        "missing": missing,
         "numeric_source": source,
-        "say_to_user": _say_to_user(status, issues, source),
+        "say_to_user": say,
     }
+
+
+def is_missing(value) -> bool:
+    """True for a spec nobody filled in."""
+    if isinstance(value, str):
+        return not value.strip()
+    return value is None or (isinstance(value, float) and np.isnan(value))
 
 
 def _in_categories(value, cats) -> bool:
