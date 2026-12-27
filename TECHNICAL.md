@@ -212,7 +212,7 @@ p2predict -m models/my_model.model -i rfq_lines.csv --interval 90
 | Checked on | every part, each priced by models that never saw its specs (5 folds, 10 with `--budget thorough`) | the other 20% |
 | Specs picked automatically | up to 10 | up to 6 |
 
-`auto` uses the blend unless one of these holds: a `--time-column` is given (the blend does not split by date), a price is zero or negative, `--log-target off`, fewer than 20 parts, or more than 3,000 parts, where the lead shrinks and the model files grow large. Naming one algorithm (`--expert -a ridge`) works as before.
+`auto` uses the blend unless one of these holds: a `--time-column` is given (the blend does not split by date), a price is zero or negative, `--log-target off`, fewer than 20 parts, or more than 40,000 parts, beyond the largest file it was tested on. Above 3,000 parts it uses fewer, coarser forest trees and deeper boosting, which keeps model files small (2–13 MB in the tests). Naming one algorithm (`--expert -a ridge`) works as before.
 
 **Two accuracy figures.** Many price files contain the same specs several times. A model tested on a part whose twin it was trained on looks better than it is on a new part, so the blend keeps identical specs in one fold. When 5% or more of the rows are repeats, the quality report gives both figures: for new parts and for specs already bought.
 
