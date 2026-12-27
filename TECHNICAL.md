@@ -91,7 +91,8 @@ rows whose specs *and* price are in the training file, which is what tells an RF
 of familiar parts apart from the price list the model learned from. Models trained
 with `--engine search` carry these estimates too, from a 5-fold refit, up to
 20,000 rows; above that, and for models saved by earlier versions, the screening
-summary says it cannot tell.
+summary says it cannot tell. Treat the result as a call list, not a full audit: a
+file checked against a model trained on it still hides many overpriced parts.
 
 **Careless callers.** `model_id` can be left out when there is one model. Spec names match regardless of case, spaces and underscores. A missing spec comes back as a question to ask the user, a wrong model name as the list of real ones, and an ambiguous price such as `1,234` is refused. Tools never overwrite a file.
 
