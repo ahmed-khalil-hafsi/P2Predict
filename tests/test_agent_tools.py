@@ -194,3 +194,10 @@ async def test_a_yearly_volume_that_is_not_a_count_of_pieces_is_refused():
     answer = await call("check_quote", features=PART, quote=20, annual_volume=-5)
     assert answer["error"]["code"] == "bad_quote"
     assert "volume" in answer["error"]["message"]
+
+
+async def test_a_damaged_model_file_says_what_to_do(tmp_path):
+    (tmp_path / "broken.model").write_text("Weight,Price\n1,2\n")
+    r = await call("predict", model_id="broken", features=PART)
+    assert r["error"]["code"] == "unreadable_model" and "broken.model" in r["error"]["message"]
+    assert "list_models" in r["error"]["what_to_do"]

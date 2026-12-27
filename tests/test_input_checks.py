@@ -176,11 +176,13 @@ def test_a_price_symbol_the_old_encoding_lacks_is_still_written(tmp_path):
 def test_simultaneous_saves_never_share_a_name(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
-    from p2predict.trained_model_io import LoadModel, save_new_model
+    import joblib
+
+    from p2predict.trained_model_io import save_new_model
 
     with ThreadPoolExecutor(8) as pool:
         paths = list(pool.map(lambda i: save_new_model({"i": i}, tmp_path, "m"), range(40)))
-    assert [LoadModel(p)["i"] for p in paths] == list(range(40))
+    assert [joblib.load(p)["i"] for p in paths] == list(range(40))
 
 
 def test_older_models_keep_pricing_na_as_the_gap_they_learned():

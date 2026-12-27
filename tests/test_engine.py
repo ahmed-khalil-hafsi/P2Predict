@@ -1,8 +1,10 @@
 """The blend and the shared training flow."""
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
 
+import p2predict
 from p2predict.blend import MEMBERS, BlendRegressor, spec_folds
 from p2predict.engine import choose_engine, fit_price_model, spec_keys
 from p2predict.explain import explain_batch
@@ -161,3 +163,46 @@ def test_the_classic_engines_price_their_own_parts_without_them(engine, blend_pa
         # One global line barely bends around ten parts, so ridge has little
         # self-vouching to undo; a tree memorises them.
         assert planted_in_top_20(model) > planted_in_top_20(blind)
+
+
+# --- files too small to train on --------------------------------------------
+
+
+@pytest.mark.parametrize("n", [1, 5])
+def test_a_file_that_is_too_small_says_so_and_counts_the_parts(n):
+    data = make_priced_parts(n)
+    with pytest.raises(ValueError, match=rf"Too few parts to train on: {n} with a price.*at least 20"):
+        fit_price_model(data, ["Weight", "Region", "Supplier"], "Price")
+
+
+@pytest.mark.parametrize("n, time_column, budget", [
+    (10, None, "fast"), (20, None, "fast"), (22, "Bought", "fast"), (30, "Bought", "thorough"),
+])
+def test_the_search_never_chooses_on_an_undefined_score(n, time_column, budget):
+    """It compared candidates on so few parts that R² was undefined: no winner,
+    and a crash on None."""
+    data = make_priced_parts(n).assign(
+        Bought=pd.date_range("2025-01-01", periods=n).astype(str))
+    fitted = fit_price_model(
+        data, ["Weight", "Region", "Supplier"], "Price", engine="search",
+        time_column=time_column, budget=budget,
+    )
+    assert len(fitted.scores) == 3 and all(np.isfinite(v) for v in fitted.scores.values())
+
+
+# --- files that aren't models -----------------------------------------------
+
+
+def test_a_file_that_is_not_a_model_is_named_not_a_traceback(tmp_path):
+    csv, other, cut = tmp_path / "parts.csv", tmp_path / "other.model", tmp_path / "cut.model"
+    make_priced_parts(30).to_csv(csv, index=False)
+    joblib.dump([1, 2, 3], other)
+    joblib.dump({"model": list(range(5000)), "target_feature": "Price"}, cut)
+    cut.write_bytes(cut.read_bytes()[:2000])
+    empty = tmp_path / "empty.model"
+    empty.touch()
+    for path in (csv, other, cut, empty):
+        with pytest.raises(ValueError, match=path.name):
+            p2predict.load_model(path)
+    with pytest.raises(FileNotFoundError):
+        p2predict.load_model(tmp_path / "missing.model")

@@ -477,7 +477,7 @@ class _PredictCommand(click.Command):
            "`p2predict mcp --models-dir DIR` (`p2predict mcp --help` for options).",
 )
 @click.version_option(package_name="p2predict", message="%(prog)s %(version)s")
-@click.option("-m", "--model", type=click.Path(exists=True),
+@click.option("-m", "--model", type=click.Path(exists=True, dir_okay=False),
               help="Path to the trained model file (.model)")
 @click.option("-p", "--predict_using",
               help='Feature values, e.g. "weight:100,color:red"')
@@ -566,7 +566,10 @@ def _run(model, predict_using, predict_file, explain_flag, interval_coverage,
             _abort(json_mode, console, "missing_model",
                    "please enter the path to the trained model.")
 
-    loaded = LoadModel(model)
+    try:
+        loaded = LoadModel(model)
+    except ValueError as exc:
+        _abort(json_mode, console, "unreadable_model", str(exc))
     trained = loaded["model"]
     if not trained:
         _abort(json_mode, console, "corrupt_model",

@@ -65,7 +65,26 @@ def save_new_model(model_metadata, folder: Path, stem: str) -> Path:
 
 
 def LoadModel(model_file):
-    return joblib.load(model_file)
+    """The saved model. A file that isn't one raises ValueError; a file that
+    can't be opened keeps its own OSError (missing, no permission)."""
+    name = Path(model_file).name
+    try:
+        loaded = joblib.load(model_file)
+    except (OSError, MemoryError):
+        raise
+    except Exception as exc:  # unpickling arbitrary bytes can raise anything
+        raise ValueError(
+            f"'{name}' can't be opened as a P2Predict model. It may be another kind "
+            "of file (such as the CSV), be damaged, or have been saved with "
+            "incompatible package versions. Choose a .model file, or train the "
+            f"model again. (Cause: {type(exc).__name__}: {str(exc)[:120]})"
+        ) from exc
+    if not isinstance(loaded, dict) or not {"model", "target_feature"} <= loaded.keys():
+        raise ValueError(
+            f"'{name}' is not a P2Predict model. Choose a .model file made by "
+            "p2predict-train."
+        )
+    return loaded
 
 
 def Serialize_Trained_Model(

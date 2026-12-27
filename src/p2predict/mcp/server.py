@@ -151,6 +151,12 @@ def _open_model(model_id: str | None):
             return model_id, PriceModel(registry.load(model_id))
         except FileNotFoundError:
             pass
+        except ValueError as exc:
+            raise _Problem(
+                "unreadable_model", str(exc),
+                what_to_do="Tell the user this model file can't be used. Call "
+                           "list_models for the others, or offer to train it again.",
+            ) from exc
     infos = registry.scan()
     if model_id:
         wanted = str(model_id).strip().removesuffix(".model").lower()

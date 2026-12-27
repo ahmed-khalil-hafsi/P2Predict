@@ -16,6 +16,7 @@ from click.testing import CliRunner
 
 from p2predict.cli.predict import main as predict_cli
 from p2predict.cli.train import train as train_cli
+from tests.conftest import make_priced_parts
 
 
 def _train_args(csv_path, **overrides):
@@ -739,3 +740,23 @@ def test_screening_leaves_the_input_alone_and_never_overwrites(blend_file, tmp_p
     assert code == 1 and doc["error"]["code"] == "file_exists"
     code, doc = _run_json(["-m", blend_file, "-i", str(rfq), "--quote", "3"])
     assert code == 1 and doc["error"]["code"] == "bad_options"
+
+
+@pytest.mark.parametrize("flags", [["--json"], []])
+def test_a_file_that_is_not_a_model_is_a_clear_error(tmp_path, flags):
+    path = tmp_path / "parts.csv"
+    path.write_text("Weight,Price\n1,2\n")
+    r = CliRunner().invoke(predict_cli, ["-m", str(path), "-p", "Weight:1", *flags])
+    assert r.exit_code != 0 and isinstance(r.exception, SystemExit)
+    assert "parts.csv" in r.output
+    if flags:
+        assert json.loads(r.stdout)["error"]["code"] == "unreadable_model"
+
+
+def test_training_on_a_handful_of_parts_says_how_many_to_bring(tmp_path):
+    path = tmp_path / "parts.csv"
+    make_priced_parts(5).to_csv(path, index=False)
+    r = CliRunner().invoke(train_cli, ["-i", str(path), "-t", "Price", "--json"])
+    error = json.loads(r.stdout)["error"]
+    assert error["code"] == "training_failed"
+    assert "5 with a price" in error["message"] and "at least 20" in error["message"]
