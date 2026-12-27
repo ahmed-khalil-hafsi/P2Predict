@@ -657,3 +657,35 @@ def test_cli_and_mcp_auto_pick_the_same_specs(tmp_path, monkeypatch, synthetic_p
         mcp_server.propose_training_plan(csv_path=csv_path, target="Price")
     ))
     assert sorted(plan["i_will_use_these_specs"]) == sorted(cli_features)
+
+
+def test_batch_prediction_keeps_a_european_file_european(
+    tmp_path, csv_path_clean, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    trained = CliRunner().invoke(train_cli, _train_args(csv_path_clean))
+    assert trained.exit_code == 0, trained.output
+    model = _saved_model(tmp_path, "ridge")
+    csv = tmp_path / "parts.csv"
+    csv.write_text("Weight;Region;Supplier;Size\n12,5;EU;A;Small\n")
+    result = CliRunner().invoke(predict_cli, ["-m", str(model), "-i", str(csv)])
+    assert result.exit_code == 0, result.output
+    header, row = csv.read_text().splitlines()[:2]
+    assert header.startswith("Weight;Region;Supplier;Size;")
+    assert row.startswith("12,5;EU;A;Small;")
+
+
+def test_batch_prediction_never_replaces_the_price_paid(
+    tmp_path, csv_path_clean, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    assert CliRunner().invoke(train_cli, _train_args(csv_path_clean)).exit_code == 0
+    model = _saved_model(tmp_path, "ridge")
+    parts = pd.read_csv(csv_path_clean).head(3)
+    batch = tmp_path / "paid.csv"
+    parts.to_csv(batch, index=False)
+    result = CliRunner().invoke(predict_cli, ["-m", str(model), "-i", str(batch)])
+    assert result.exit_code == 0, result.output
+    after = pd.read_csv(batch)
+    assert after["Price"].tolist() == parts["Price"].tolist()
+    assert after["Price_predicted"].notna().all()

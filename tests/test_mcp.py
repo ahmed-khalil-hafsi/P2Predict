@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import joblib
@@ -17,71 +18,78 @@ from p2predict.intervals import compute_calibration_residuals
 from p2predict.prepare_data import prepare_data
 from p2predict.mcp.registry import ModelRegistry
 from p2predict.mcp import server as mcp_server
+from tests.conftest import _synthetic_parts
 
 
-@pytest.fixture
-def mcp_registry(tmp_path, synthetic_parts):
-    """Train a model, save it, wire up a ModelRegistry."""
+def _train_and_save(df, path_for):
+    """Full auto-mode training, saved the way the train tool saves it."""
     features = ["Weight", "Region", "Supplier", "Size"]
-    X_train, X_test, y_train, y_test, num, cat = prepare_data(
-        synthetic_parts, features, "Price"
-    )
+    X_train, X_test, y_train, y_test, num, cat = prepare_data(df, features, "Price")
     model, algo, scores, log_t = auto_train(
         X_train, y_train, num, cat, budget="fast"
     )
-    bg = X_train.sample(min(100, len(X_train)), random_state=0).reset_index(drop=True)
-    cal = compute_calibration_residuals(model, X_test, y_test)
-    y_pred = model.predict(X_test)
-
     meta = Serialize_Trained_Model(
         algo, features, "Price", model, scores[algo],
-        log_target=log_t, background_sample=bg, calibration=cal,
+        log_target=log_t,
+        background_sample=X_train.sample(
+            min(100, len(X_train)), random_state=0
+        ).reset_index(drop=True),
+        calibration=compute_calibration_residuals(model, X_test, y_test),
     )
     meta["holdout_y_test"] = y_test.tolist()
-    meta["holdout_y_pred"] = y_pred.tolist()
+    meta["holdout_y_pred"] = model.predict(X_test).tolist()
+    path = path_for(algo)
+    save_model(meta, str(path))
+    return path, log_t
 
+
+# The model search takes seconds, so each model is trained once per run. Every
+# test still gets its own folder, its own copy of the file and a new registry.
+@pytest.fixture(scope="session")
+def _trained_model_file(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("trained")
+    path, _ = _train_and_save(
+        _synthetic_parts(n=200), lambda algo: folder / f"{algo}_Price_test.model"
+    )
+    return path
+
+
+@pytest.fixture(scope="session")
+def _trained_log_model_file(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("trained_log")
+    path, log_t = _train_and_save(
+        _synthetic_parts(n=200, skewed=True),
+        lambda algo: folder / f"{algo}_Price_log_test.model",
+    )
+    assert log_t, "skewed fixture expected to yield a log-target model"
+    return path
+
+
+@pytest.fixture
+def mcp_registry(tmp_path, _trained_model_file):
+    """A ModelRegistry holding one trained model, wired into the server."""
     models_dir = tmp_path / "models"
     models_dir.mkdir()
-    model_path = models_dir / f"{algo}_Price_test.model"
-    save_model(meta, str(model_path))
-
+    shutil.copy(_trained_model_file, models_dir)
     registry = ModelRegistry(models_dir)
     mcp_server._registry = registry
-    yield registry, model_path.stem
+    yield registry, _trained_model_file.stem
     mcp_server._registry = None
 
 
 @pytest.fixture
-def log_target_model_id(tmp_path, synthetic_parts_skewed):
-    """Train and wire a LOG-TARGET model (skewed prices trigger the log wrap).
+def log_target_model_id(tmp_path, _trained_log_model_file):
+    """Wire a LOG-TARGET model (skewed prices trigger the log wrap).
 
     The explain/predict price-space agreement regression test needs a model
     whose inner estimator predicts log(price); the default mcp_registry model
     is additive and would not exercise that path.
     """
-    features = ["Weight", "Region", "Supplier", "Size"]
-    X_train, X_test, y_train, y_test, num, cat = prepare_data(
-        synthetic_parts_skewed, features, "Price"
-    )
-    model, algo, scores, log_t = auto_train(
-        X_train, y_train, num, cat, budget="fast"
-    )
-    assert log_t, "skewed fixture expected to yield a log-target model"
-    bg = X_train.sample(min(100, len(X_train)), random_state=0).reset_index(drop=True)
-    cal = compute_calibration_residuals(model, X_test, y_test)
-
-    meta = Serialize_Trained_Model(
-        algo, features, "Price", model, scores[algo],
-        log_target=log_t, background_sample=bg, calibration=cal,
-    )
     models_dir = tmp_path / "log_models"
     models_dir.mkdir()
-    model_path = models_dir / f"{algo}_Price_log_test.model"
-    save_model(meta, str(model_path))
-
-    registry = ModelRegistry(models_dir)
-    mcp_server._registry = registry
-    yield model_path.stem
+    shutil.copy(_trained_log_model_file, models_dir)
+    mcp_server._registry = ModelRegistry(models_dir)
+    yield _trained_log_model_file.stem
     mcp_server._registry = None
 
 
@@ -1116,3 +1124,202 @@ async def test_train_drop_says_which_rows_it_removed(registry, tmp_path, synthet
     lines = {r["csv_line"] for r in block["flagged_rows"]}
     assert {32, 33} <= lines
     assert any("REMOVED" in w and "line 32" in w for w in trained["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# Hostile or messy input must never take the server down
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["", "Weight,Price\n"])
+async def test_an_empty_csv_is_an_error_not_a_server_exit(registry, tmp_path, text):
+    # The CSV loader used to raise SystemExit, which ended the whole server.
+    csv = tmp_path / "empty.csv"
+    csv.write_text(text)
+    for call in (
+        mcp_server.propose_training_plan(str(csv), "Price"),
+        mcp_server.train(str(csv), "Price"),
+    ):
+        assert "empty" in _parse(await call)["error"]["message"]
+
+
+def _strict(text):
+    def reject(token):
+        raise ValueError(f"not valid JSON: {token}")
+    return json.loads(text, parse_constant=reject)
+
+
+@pytest.mark.asyncio
+async def test_na_region_flags_and_blanks_survive_the_whole_path(registry, tmp_path):
+    rng = np.random.default_rng(0)
+    n = 120
+    df = pd.DataFrame({
+        "Weight": rng.uniform(1, 20, n),
+        "Region": rng.choice(["NA", "EU"], n),
+        "Coated": rng.random(n) > 0.5,
+    })
+    df["Price"] = 2 * df["Weight"] * np.where(df["Region"] == "NA", 2.0, 1.0)
+    csv = tmp_path / "na.csv"
+    df.to_csv(csv, index=False)
+    trained = _strict(await mcp_server.train(
+        str(csv), "Price", features=["Weight", "Region", "Coated"],
+        algorithm="ridge", log_target="on",
+    ))
+    assert trained["missing_values"]["specs"] == {}
+
+    part = {"Weight": 8.0, "Coated": True}
+    na, eu = [
+        _strict(await mcp_server.predict(trained["model_id"], {**part, "Region": r}))
+        for r in ("NA", "EU")
+    ]
+    assert na["in_domain"]["status"] == "in_domain"
+    assert na["prediction"] / eu["prediction"] == pytest.approx(2.0, rel=0.05)
+
+    batch = df.drop(columns="Price").head(3)
+    batch.loc[0, "Weight"] = np.nan
+    batch.to_csv(csv, index=False)
+    out = _strict(await mcp_server.predict_from_csv(trained["model_id"], str(csv)))
+    first, second = out["predictions"][:2]
+    assert first["input"]["Weight"] is None
+    assert first["in_domain"]["status"] == "unknown"
+    assert second["in_domain"]["status"] == "in_domain"
+    assert isinstance(second["input"]["Coated"], bool)
+
+
+@pytest.mark.asyncio
+async def test_generate_report_never_replaces_a_file(model_id, tmp_path):
+    notes = tmp_path / "notes.txt"
+    contract = tmp_path / "contract.pdf"
+    for path, code in ((notes, "bad_output_path"), (contract, "file_exists")):
+        path.write_text("keep me")
+        result = _parse(await mcp_server.generate_report(model_id, str(path)))
+        assert result["error"]["code"] == code
+        assert path.read_text() == "keep me"
+
+
+@pytest.mark.asyncio
+async def test_generate_report_default_path_can_be_regenerated(model_id):
+    for _ in range(2):
+        assert "error" not in _parse(await mcp_server.generate_report(model_id))
+
+
+# ---------------------------------------------------------------------------
+# Registry freshness
+# ---------------------------------------------------------------------------
+
+
+def test_listing_reads_each_model_file_once(registry, model_id, monkeypatch):
+    from p2predict.mcp import registry as registry_module
+
+    source = registry.models_dir / f"{model_id}.model"
+    for i in range(registry_module.MAX_LOADED_MODELS + 3):
+        shutil.copy(source, registry.models_dir / f"copy{i}.model")
+    reads = []
+    real = registry_module.LoadModel
+    monkeypatch.setattr(
+        registry_module, "LoadModel", lambda p: reads.append(p) or real(p)
+    )
+    first = registry.scan()
+    assert len(reads) == len(first) == registry_module.MAX_LOADED_MODELS + 4
+    assert registry.scan() == first
+    assert len(reads) == len(first)
+
+
+def test_a_deleted_or_replaced_model_is_not_served_from_memory(registry, model_id):
+    path = registry.models_dir / f"{model_id}.model"
+    before = registry.load(model_id)
+    assert registry.load(model_id) is before
+
+    replaced = dict(before, target_feature="Cost")
+    save_model(replaced, str(path))
+    os.utime(path, ns=(1, 1))
+    assert registry.load(model_id)["target_feature"] == "Cost"
+    assert registry.get_info(model_id).target == "Cost"
+
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        registry.load(model_id)
+    assert registry.scan() == []
+
+
+# ---------------------------------------------------------------------------
+# The same part, however it is spelled, gets the same price
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["flags", "flags_with_unknown"])
+def coated_model(request, registry, tmp_path):
+    """Coating doubles the price. The CSV holds pure True/False, or True/False
+    next to an "unknown", which pandas reads as text."""
+    import asyncio
+
+    rng = np.random.default_rng(0)
+    n = 120
+    coated = rng.random(n) > 0.5
+    df = pd.DataFrame({
+        "Weight": rng.uniform(1, 9, n),
+        "Coated": coated,
+        "Supplier": rng.choice(["Texas Instruments", "Acme"], n),
+        "Price": 1.0,
+    })
+    df["Price"] = 2 * df["Weight"] * np.where(coated, 2, 1)
+    if request.param == "flags_with_unknown":
+        df["Coated"] = df["Coated"].astype(str)
+        df.loc[0, "Coated"] = "unknown"
+    csv = tmp_path / "coated.csv"
+    df.to_csv(csv, index=False)
+    trained = _parse(asyncio.run(mcp_server.train(
+        str(csv), "Price", features=["Weight", "Coated", "Supplier"],
+        algorithm="xgboost", log_target="on",
+    )))
+    return trained["model_id"]
+
+
+COATED_PART = {"Weight": 5, "Coated": True, "Supplier": "Texas Instruments"}
+
+
+@pytest.mark.asyncio
+async def test_a_flag_is_read_the_same_as_true_or_text(coated_model):
+    async def price(**spec):
+        r = _parse(await mcp_server.predict(coated_model, {**COATED_PART, **spec}))
+        assert r["in_domain"]["status"] == "in_domain"
+        return r["prediction"]
+
+    plain = await price(Coated=False)
+    assert await price(Coated=True) == pytest.approx(2 * plain, rel=0.15)
+    for same in ("True", "true"):
+        assert await price(Coated=same) == await price(Coated=True)
+    assert await price(Coated="False") == plain
+    assert await price(Supplier="texas  instruments") == await price()
+
+    change = _parse(await mcp_server.what_if(coated_model, COATED_PART, {"Coated": False}))
+    assert change["whatif"]["summary"]["direction"] == "saves"
+    assert change["whatif"]["summary"]["effect_pct"] == pytest.approx(50, abs=8)
+
+
+@pytest.mark.asyncio
+async def test_a_number_with_units_is_refused_not_guessed(coated_model, tmp_path):
+    part = {**COATED_PART, "Weight": "5 kg"}
+    for call in (
+        mcp_server.predict(coated_model, part),
+        mcp_server.predict_batch(coated_model, [part]),
+        mcp_server.explain(coated_model, part),
+        mcp_server.predict_interval(coated_model, part),
+        mcp_server.what_if(coated_model, COATED_PART, {"Weight": "5 kg"}),
+    ):
+        assert "5 kg" in _parse(await call)["error"]["message"]
+    # In a file, one bad cell must not sink the other parts.
+    csv = tmp_path / "batch.csv"
+    pd.DataFrame([part, COATED_PART]).to_csv(csv, index=False)
+    bad, good = _parse(await mcp_server.predict_from_csv(coated_model, str(csv)))["predictions"]
+    assert (bad["in_domain"]["status"], good["in_domain"]["status"]) == ("unknown", "in_domain")
+
+
+@pytest.mark.asyncio
+async def test_what_if_never_vouches_for_a_supplier_it_has_not_seen(coated_model):
+    for changes in ({"Supplier": "Nobody Ltd"}, {"Weight": 4000}):
+        r = _parse(await mcp_server.what_if(coated_model, COATED_PART, changes))
+        assert r["in_domain"]["status"] == "out_of_domain"
+        assert r["whatif"]["summary"]["reliability"] == "quote"
+        assert "outside what the model has seen" in r["whatif"]["summary"]["say_to_user"]

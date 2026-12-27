@@ -1,10 +1,13 @@
 import datetime
+import itertools
+import os
 from pathlib import Path
 
 import joblib
 import sklearn
 
-from p2predict.input_checks import check_csv_sanity
+from p2predict.input_checks import check_csv_sanity, read_parts_csv  # noqa: F401
+
 
 def _package_version() -> str:
     """The installed package version, from pyproject.toml via its metadata.
@@ -34,6 +37,31 @@ def SaveModel(model_metadata, model_name):
     if str(parent) not in ("", "."):
         parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(model_metadata, model_name)
+
+
+def save_new_model(model_metadata, folder: Path, stem: str) -> Path:
+    """Save under ``stem``, or ``stem_2``, ``stem_3``... if that is taken.
+
+    Two trainings can finish within the same second, even at the same time, so
+    the name is claimed atomically. The file appears complete or not at all.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in itertools.count(1):
+        path = folder / (f"{stem}.model" if n == 1 else f"{stem}_{n}.model")
+        try:
+            path.touch(exist_ok=False)
+            break
+        except FileExistsError:
+            continue
+    partial = path.with_suffix(".partial")
+    try:
+        joblib.dump(model_metadata, partial)
+        os.replace(partial, path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 def LoadModel(model_file):

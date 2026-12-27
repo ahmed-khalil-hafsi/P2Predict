@@ -6,7 +6,9 @@ from sklearn.compose import TransformedTargetRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, TargetEncoder
 
+from p2predict.domain import is_missing
 from p2predict.explain import Explanation
+from p2predict.input_checks import REAL_TEXT_VALUES
 from p2predict.whatif import WhatIfResult, interaction_is_material
 
 
@@ -48,12 +50,74 @@ def extract_feature_info(pipeline):
     return feature_types, all_categories
 
 
-def coerce_features(features_df, feature_types):
-    """Coerce numerical columns to numeric dtype."""
+def coerce_features(features_df, feature_types, categories=None, strict=False):
+    """Put raw input values into the form the model was trained on.
+
+    Numeric specs become numbers. With ``categories`` (the second result of
+    :func:`extract_feature_info`), each category is matched to the trained one
+    it stands for: JSON ``true`` to a "True" read from a CSV, ``8`` to "8.0",
+    "texas instruments" to "Texas Instruments". Left as they are, those count
+    as never seen and are silently priced as the average.
+
+    ``strict`` raises ``ValueError`` on a number that can't be read, such as
+    "20 pins". Otherwise it becomes a gap, which suits a file of many parts.
+    """
     for col, kind in feature_types.items():
-        if col in features_df.columns and kind == "Numerical":
-            features_df[col] = pd.to_numeric(features_df[col], errors="coerce")
+        if col not in features_df.columns:
+            continue
+        if kind == "Numerical":
+            numbers = pd.to_numeric(features_df[col], errors="coerce")
+            if strict:
+                unread = numbers.isna() & ~features_df[col].map(is_missing)
+                if unread.any():
+                    raise ValueError(
+                        f"Couldn't read '{features_df.loc[unread, col].iloc[0]}' as a "
+                        f"number for '{col}'. Give the number alone, without units."
+                    )
+            features_df[col] = numbers
+        elif categories and categories.get(col):
+            known = _category_lookup(categories[col])
+            features_df[col] = pd.Series(
+                [_match_category(v, known) for v in features_df[col]],
+                index=features_df.index, dtype=object,
+            )
     return features_df
+
+
+def _category_key(value) -> str:
+    """Spelling-insensitive form of a category: case, spacing, 8 vs 8.0."""
+    text = " ".join(str(value).split()).casefold()
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    return repr(number) if np.isfinite(number) else text
+
+
+def _category_lookup(known) -> tuple[set, dict]:
+    by_key: dict[str, list] = {}
+    for category in known:
+        by_key.setdefault(_category_key(category), []).append(category)
+    # Two trained categories that differ only in spelling stay apart.
+    lookup = {key: group[0] for key, group in by_key.items() if len(group) == 1}
+    # Models trained before "NA" and "None" were kept as text learned those
+    # parts as "missing". Keep pricing them the way the model knows them.
+    if any(is_missing(c) for c in known):
+        for text in REAL_TEXT_VALUES:
+            lookup.setdefault(_category_key(text), np.nan)
+    return {(type(c), c) for c in known}, lookup
+
+
+def _match_category(value, known: tuple[set, dict]):
+    exact, by_key = known
+    if is_missing(value):
+        return np.nan
+    try:
+        if (type(value), value) in exact:
+            return value
+    except TypeError:  # an unhashable value, such as a list
+        value = str(value)
+    return by_key.get(_category_key(value), value)
 
 
 def interval_to_dicts(intervals) -> list[dict]:

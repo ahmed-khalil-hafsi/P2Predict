@@ -172,22 +172,9 @@ def _error(code: str, message: str) -> str:
 
 
 def _ok(data: dict) -> str:
-    return json.dumps(data, default=_json_default)
+    from p2predict.json_output import to_json
 
-
-def _json_default(obj: Any) -> Any:
-    import numpy as np
-    import pandas as pd
-
-    if isinstance(obj, (np.integer,)):
-        return int(obj)
-    if isinstance(obj, (np.floating,)):
-        return float(obj)
-    if isinstance(obj, np.ndarray):
-        return obj.tolist()
-    if isinstance(obj, pd.Timestamp):
-        return str(obj)
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+    return to_json(data)
 
 
 # ---------------------------------------------------------------------------
@@ -263,9 +250,9 @@ async def predict(model_id: str, features: dict) -> str:
     from p2predict.model_utils import extract_feature_info, inner_pipeline
 
     pipeline = inner_pipeline(loaded["model"])
-    feature_types, _ = extract_feature_info(pipeline)
+    feature_types, categories = extract_feature_info(pipeline)
     try:
-        df = features_to_dataframe(features, loaded["features"], feature_types)
+        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
     except ValueError as e:
         return _error("missing_feature", str(e))
 
@@ -277,7 +264,7 @@ async def predict(model_id: str, features: dict) -> str:
         "target": loaded.get("target_feature"),
         "prediction": float(preds[0]),
         "input": features,
-        "in_domain": check_part(features, training_domain(loaded)),
+        "in_domain": check_part(df.iloc[0].to_dict(), training_domain(loaded)),
     })
 
 
@@ -321,9 +308,9 @@ async def predict_batch(
     )
 
     pipeline = inner_pipeline(loaded["model"])
-    feature_types, _ = extract_feature_info(pipeline)
+    feature_types, categories = extract_feature_info(pipeline)
     try:
-        df = rows_to_dataframe(rows, loaded["features"], feature_types)
+        df = rows_to_dataframe(rows, loaded["features"], feature_types, categories)
     except ValueError as e:
         return _error("missing_feature", str(e))
 
@@ -333,8 +320,8 @@ async def predict_batch(
     domain = training_domain(loaded)
     rows_out = [
         {"input": row, "prediction": float(p),
-         "in_domain": check_part(row, domain)}
-        for row, p in zip(rows, preds)
+         "in_domain": check_part(seen, domain)}
+        for row, seen, p in zip(rows, df.to_dict("records"), preds)
     ]
 
     result: dict[str, Any] = {
@@ -429,9 +416,9 @@ async def explain(model_id: str, features: dict, top_n: int = 3) -> str:
     )
 
     pipeline = inner_pipeline(loaded["model"])
-    feature_types, _ = extract_feature_info(pipeline)
+    feature_types, categories = extract_feature_info(pipeline)
     try:
-        df = features_to_dataframe(features, loaded["features"], feature_types)
+        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
     except ValueError as e:
         return _error("missing_feature", str(e))
 
@@ -503,9 +490,9 @@ async def predict_interval(
     )
 
     pipeline = inner_pipeline(loaded["model"])
-    feature_types, _ = extract_feature_info(pipeline)
+    feature_types, categories = extract_feature_info(pipeline)
     try:
-        df = features_to_dataframe(features, loaded["features"], feature_types)
+        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
     except ValueError as e:
         return _error("missing_feature", str(e))
 
@@ -522,7 +509,7 @@ async def predict_interval(
     ir = intervals[0]
     from p2predict.domain import cap_reliability, check_part, training_domain
 
-    in_domain = check_part(features, training_domain(loaded))
+    in_domain = check_part(df.iloc[0].to_dict(), training_domain(loaded))
     interval = interval_to_dicts(intervals)[0]
     # The interval verdict grades the model's price segment, not the part --
     # under a log-target the prediction cancels out of the width ratio, so an
@@ -581,9 +568,9 @@ async def what_if(
     )
 
     pipeline = inner_pipeline(loaded["model"])
-    feature_types, _ = extract_feature_info(pipeline)
+    feature_types, categories = extract_feature_info(pipeline)
     try:
-        df = features_to_dataframe(features, loaded["features"], feature_types)
+        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
     except ValueError as e:
         return _error("missing_feature", str(e))
 
@@ -594,6 +581,15 @@ async def what_if(
                 f"Cannot change '{key}': not a training feature. "
                 f"Valid features: {list(feature_types.keys())}",
             )
+
+    # Read the new values the same way as the base part's.
+    try:
+        changed = features_to_dataframe(
+            {**features, **changes}, loaded["features"], feature_types, categories
+        )
+    except ValueError as e:
+        return _error("bad_whatif", str(e))
+    changes = {key: changed.iloc[0][key] for key in changes}
 
     calibration = loaded.get("calibration") if coverage else None
     background = loaded.get("background_sample")
@@ -626,10 +622,30 @@ async def what_if(
     except ValueError as e:
         return _error("whatif_error", str(e))
 
+    from p2predict.domain import cap_reliability, check_part, training_domain
+
+    whatif = whatif_to_dict(result)
+    # A move is only as good as its weaker end: a supplier the model has never
+    # seen is priced as the average one, which says nothing about that supplier.
+    domain = training_domain(loaded)
+    before = check_part(df.iloc[0].to_dict(), domain)
+    after = check_part(changed.iloc[0].to_dict(), domain)
+    in_domain = before if before["status"] == "out_of_domain" else after
+    if in_domain["status"] == "in_domain":
+        in_domain = before
+    summary = whatif["summary"]
+    capped = cap_reliability(
+        summary.get("reliability", "quote"), in_domain["status"]
+    )
+    if capped != summary.get("reliability") or in_domain["status"] == "out_of_domain":
+        summary["reliability"] = capped
+        summary["say_to_user"] = in_domain["say_to_user"]
+        summary["capped_by"] = "in_domain"
     return _ok({
         "model_id": model_id,
         "target": loaded.get("target_feature"),
-        "whatif": whatif_to_dict(result),
+        "whatif": whatif,
+        "in_domain": in_domain,
     })
 
 
@@ -662,8 +678,7 @@ async def predict_from_csv(
     except FileNotFoundError as e:
         return _error("model_not_found", str(e))
 
-    import pandas as pd
-
+    from p2predict.input_checks import read_parts_csv
     from p2predict.model_utils import (
         coerce_features,
         explanation_to_dict,
@@ -672,12 +687,15 @@ async def predict_from_csv(
         interval_to_dicts,
     )
 
+    pipeline = inner_pipeline(loaded["model"])
+    feature_types, categories = extract_feature_info(pipeline)
+
     path = Path(csv_path)
     if not path.exists():
         return _error("file_not_found", f"CSV not found: {csv_path}")
 
     try:
-        df = pd.read_csv(csv_path)
+        df = read_parts_csv(csv_path, text_columns=categories)
     except Exception as e:
         return _error("csv_read_error", str(e))
 
@@ -689,22 +707,22 @@ async def predict_from_csv(
             f"CSV is missing columns: {missing}. Expected: {model_features}",
         )
 
-    pipeline = inner_pipeline(loaded["model"])
-    feature_types, _ = extract_feature_info(pipeline)
-    X = coerce_features(df[model_features].copy(), feature_types)
+    X = coerce_features(df[model_features].copy(), feature_types, categories)
 
     preds = await asyncio.to_thread(loaded["model"].predict, X)
 
     from p2predict.domain import check_part, training_domain
 
     domain = training_domain(loaded)
+    # Judge each part on what the model was given, after spelling fixes.
+    as_seen = X.to_dict("records")
     rows_out: list[dict] = []
     for i in range(len(X)):
         row_input = {f: df[f].iloc[i] for f in model_features}
         row_data: dict[str, Any] = {
             "input": row_input,
             "prediction": float(preds[i]),
-            "in_domain": check_part(row_input, domain),
+            "in_domain": check_part(as_seen[i], domain),
         }
         rows_out.append(row_data)
 
@@ -789,13 +807,13 @@ def _prepare_training_data(
         apply_outlier_policy,
         describe_feature_outliers,
     )
-    from p2predict.trained_model_io import load_csv_file
+    from p2predict.input_checks import read_parts_csv
 
     path = Path(csv_path)
     if not path.exists():
         raise FileNotFoundError(f"CSV not found: {csv_path}")
 
-    data = load_csv_file(csv_path)
+    data = read_parts_csv(csv_path)
     rows_loaded = len(data)
     if target not in data.columns:
         raise ValueError(
@@ -1097,7 +1115,8 @@ async def train(
     registry = _get_registry()
 
     def _do_train() -> dict:
-        from p2predict import auto_train, Serialize_Trained_Model, save_model
+        from p2predict import auto_train, Serialize_Trained_Model
+        from p2predict.trained_model_io import save_new_model
         from p2predict.feature_selection import find_leaky_features
         from p2predict.intervals import compute_calibration_residuals
         from p2predict.model_evals import evaluate_model
@@ -1237,10 +1256,8 @@ async def train(
             importances_block = []
 
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        model_filename = f"{algo}_{safe_filename_part(target)}_{timestamp}.model"
-        model_path = registry.models_dir / model_filename
-        registry.models_dir.mkdir(parents=True, exist_ok=True)
-        save_model(model_metadata, str(model_path))
+        stem = f"{algo}_{safe_filename_part(target)}_{timestamp}"
+        model_path = save_new_model(model_metadata, registry.models_dir, stem)
 
         model_id = model_path.stem
         registry.register(model_id, model_path, model_metadata)
@@ -1410,6 +1427,19 @@ async def generate_report(
 
     if output_path is None:
         output_path = str(registry.models_dir / f"{model_id}_report.pdf")
+    else:
+        # The path comes from an agent, so it must not be able to replace a
+        # file the user cares about. The default path is ours to regenerate.
+        target = Path(output_path).expanduser()
+        if target.suffix.lower() != ".pdf":
+            return _error("bad_output_path", "output_path must end in .pdf")
+        if target.exists():
+            return _error(
+                "file_exists",
+                f"'{target}' already exists. Pick another name, or leave "
+                "output_path out to save it next to the model.",
+            )
+        output_path = str(target)
 
     def _generate() -> str:
         import matplotlib

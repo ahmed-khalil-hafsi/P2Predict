@@ -162,22 +162,46 @@ Errors (any command, when --json is set)
 from __future__ import annotations
 
 import json
+import math
 import sys
 from typing import Any
 
 JSON_SCHEMA_VERSION = "1.0"
 
 
+def to_json(payload: Any, **kwargs: Any) -> str:
+    """Serialise to standards-compliant JSON, for the CLIs and the MCP server.
+
+    A blank spec reaches us as NaN, which ``json`` would print as a bare
+    ``NaN`` that strict parsers reject. Those become ``null``.
+    """
+    try:
+        return json.dumps(payload, default=_json_default, allow_nan=False, **kwargs)
+    except ValueError:
+        return json.dumps(
+            _nan_to_none(payload), default=_json_default, allow_nan=False, **kwargs
+        )
+
+
+def _nan_to_none(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _nan_to_none(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_nan_to_none(v) for v in obj]
+    if obj is None or isinstance(obj, (str, bool, int)):
+        return obj
+    if not isinstance(obj, float):
+        try:
+            return _nan_to_none(_json_default(obj))
+        except TypeError:
+            return obj
+    return obj if math.isfinite(obj) else None
+
+
 def emit(payload: dict[str, Any]) -> None:
     """Write the JSON payload to stdout. Single source of truth so the
     serialisation options stay consistent across the two CLIs."""
-    json.dump(
-        payload,
-        sys.stdout,
-        indent=2,
-        default=_json_default,
-        ensure_ascii=False,
-    )
+    sys.stdout.write(to_json(payload, indent=2, ensure_ascii=False))
     sys.stdout.write("\n")
     sys.stdout.flush()
 

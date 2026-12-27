@@ -9,10 +9,12 @@ def features_to_dataframe(
     features: dict,
     expected_features: list[str],
     feature_types: dict[str, str],
+    categories: dict[str, list] | None = None,
 ) -> pd.DataFrame:
     """Convert a features dict from an MCP tool call to a single-row DataFrame.
 
-    Validates that all expected features are present and coerces numeric types.
+    Validates that all expected features are present and puts every value into
+    the form the model was trained on.
     """
     missing = [f for f in expected_features if f not in features]
     if missing:
@@ -22,13 +24,14 @@ def features_to_dataframe(
         )
     row = {f: features[f] for f in expected_features}
     df = pd.DataFrame([row])
-    return coerce_features(df, feature_types)
+    return coerce_features(df, feature_types, categories, strict=True)
 
 
 def rows_to_dataframe(
     rows: list[dict],
     expected_features: list[str],
     feature_types: dict[str, str],
+    categories: dict[str, list] | None = None,
 ) -> pd.DataFrame:
     """Convert a list of feature dicts to a multi-row DataFrame."""
     if not rows:
@@ -41,4 +44,4 @@ def rows_to_dataframe(
                 f"Expected: {expected_features}"
             )
     df = pd.DataFrame([{f: r[f] for f in expected_features} for r in rows])
-    return coerce_features(df, feature_types)
+    return coerce_features(df, feature_types, categories, strict=True)

@@ -5,6 +5,27 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 ## [Unreleased]
 
 ### Fixed
+- **The same spec gets the same price however it is spelled.** JSON `true` against a CSV's `True`, `8` against `8.0`, or "texas instruments" against "Texas Instruments" did not match the trained category, so the part was priced as an average one and could still be reported as in range. Values are now matched to the trained category first. A number with a unit ("20 pins") was silently treated as blank; it is now refused with a clear message, or flagged `unknown` when it sits in one row of a file.
+- **`what_if` no longer vouches for a supplier or a value the model has never seen.** It now returns the same `in_domain` block as `predict`, and that caps its verdict.
+- **Batch prediction in the CLI no longer replaces the prices in your file.** If the CSV already has a column named like the target, estimates go to `<target>_predicted`. Your other cells are written back unchanged, and a failed write leaves the original file intact.
+- **An empty or malformed CSV no longer shuts down the MCP server.** The shared CSV loader exited the process, which is right for the CLI and fatal for a server: `train` and `propose_training_plan` never answered and every later call failed. They now return an error.
+- **"NA" (North America) and "None" (as in no coating) are kept as values in text columns.** pandas reads both as missing by default, so North American parts lost their region in training and were priced as something else. They still count as missing in number and true/false columns; blanks, `N/A`, `null` and `nan` are missing everywhere. Retrain a model whose data uses these values to benefit; until then it prices those parts as it did before.
+- **A part with a blank spec is no longer reported as "looks like the ones the model was built on".** The `in_domain` block now has the status `unknown`, lists the gaps in a new `missing` field, and says the model filled them in.
+- **`predict_from_csv` works on files with true/false columns**, and blank cells come back as `null` instead of a bare `NaN`, which is not valid JSON. Same for the CLI's `--json`.
+- **Two models trained within the same second no longer overwrite each other.**
+- **A model deleted or replaced on disk is no longer served from memory** by a running MCP server.
+
+### Security
+- **`generate_report` can no longer overwrite the user's files.** `output_path` must end in `.pdf` and must not exist yet. The default path next to the model can still be regenerated.
+
+### Added
+- **Semicolon and tab separated CSVs, decimal commas, thousands separators, gzip and Windows encodings are read automatically**, for training and batch prediction, in the CLI and over MCP. The CLI writes batch results back in the format the file came in. A file where `1.250` could mean either 1250 or 1.25 is refused rather than guessed at.
+
+### Performance
+- **Auto training is faster on files of up to 5,000 rows, for the same models**: on a 4-core machine about 7.5 s to 5–6 s at 200 rows and 10 s to 9 s at 3,000. Candidates were each starting a thread per core inside a search that already used every core. Larger files train as before.
+- **`list_models` reads each model file once** instead of re-reading all but the last five on every call.
+
+### Fixed earlier in this cycle
 - **`what_if` no longer calls well-sampled findings "close to a guess".** A changed spec with a small share of overall importance was always labelled `quote` ("barely represented in this data … get a quote"), even when thousands of parts carried each value. Importance share measures how much a spec moves price across the catalogue, not how much data stands behind a comparison, so it broke whenever one spec dominates (vCPU count on cloud server prices). A low-importance change is now `quote` only when the compared values are actually rare in the model's training sample; on common values it is `caution` (`weak_signal_well_sampled`): the direction is solid, the size a guide. The `moderate` message also stopped claiming a spec is "moderately represented". See `research/whatif_reliability_flag.md`.
 - **`what_if` on a true/false spec no longer crashes the MCP tool** with `Object of type bool is not JSON serializable`. The from/to values are now converted from NumPy scalars before serialisation.
 
