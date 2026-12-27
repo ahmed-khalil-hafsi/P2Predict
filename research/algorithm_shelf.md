@@ -1,5 +1,9 @@
 # Finding: what the benchmark does — and does not — say about the algorithm shelf
 
+**Update (2026-12):** items B (blending) and C (cross-fitting) have since been
+measured and shipped, see [`blend_engine.md`](blend_engine.md). The text below is
+the record of the September decision.
+
 **Status: decided (2026-09-15) — two declined, one carried forward.** Of the
 three changes this started as, two do **not** clear the bar that prior
 decisions already set and are declined: adding CatBoost/LightGBM (the

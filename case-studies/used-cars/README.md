@@ -90,6 +90,9 @@ Because the Random Forest captures non-linear curves, it correctly identifies th
 
 ## Part 2: Under the Hood
 
+> **Engine note.** Every number in this case study was produced by the engine that was the default up to v1.4 (one algorithm chosen by cross-validation, checked on a fifth of the rows). From v1.5 the default is the [blend](../../TECHNICAL.md#engines), which is usually more accurate but reports accuracy differently, so the commands below pass `--engine search` to reproduce exactly what is written here. Drop that flag to see what the current default does.
+
+
 For the technical team, here is how the pipeline processes the Craigslist dataset.
 
 ### Data
@@ -154,6 +157,7 @@ python prepare_data.py
 #    Note: We warn on target outliers to keep the right tail, but drop feature outliers (typos).
 #    The --report flag generates the PDF automatically.
 p2predict-train \
+  --engine search \
   -i data/vehicles_training.csv \
   -t price \
   -tf year,odometer,manufacturer,condition,fuel,transmission,drive,type,state,paint_color \
@@ -177,6 +181,7 @@ If you just want to test the workflow without a Kaggle account, we included a sc
 ```bash
 cd case-studies/used-cars
 p2predict-train \
+  --engine search \
   -i data-sample/vehicles_sample.csv \
   -t price \
   -tf year,odometer,manufacturer,condition,fuel,transmission,drive,type,state,paint_color \

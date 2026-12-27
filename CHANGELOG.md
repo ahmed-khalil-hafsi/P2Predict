@@ -4,6 +4,45 @@ All notable changes to P2Predict are recorded here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Changed
+- **Training now uses a blend of three models by default.** It averages a price formula, extremely randomised trees and XGBoost, with weights learned on your data, instead of crowning one algorithm. It trains on every part instead of 80% of them, and checks itself on every part instead of the other 20%. On seven public price lists it was more accurate on average on every one, by 2–17% (9% overall), and its likely ranges hold closer to their promise; figures, the worst single run and the limits are in [`research/blend_engine.md`](research/blend_engine.md). The original engine is one switch away (`--engine search`, or `algorithm="search"`) and still runs by itself for `--time-column`, prices at or below zero, `--log-target off`, fewer than 20 or more than 3,000 parts. Existing models keep working unchanged.
+- **Accuracy is reported for parts that are new to the model.** Rows with identical specs are kept together when the blend checks itself. A file with many repeat purchases can therefore show a larger error than before: the old figure was partly measured on parts the model had already seen. When 5% or more of the rows are repeats, both figures are shown.
+- **A model that is usually more than 15% off is no longer called "trustworthy"**, however high its R². It reads "usable", and price bands and the overall verdict can no longer contradict each other.
+- **Automatic selection keeps up to 10 specs for the blend** (6 for the original engine, as before).
+- **`predict_batch` and `predict_from_csv` show the first 50 rows.** For the rest, pass `output_path`.
+- **`examples/python_api.py` and the documented Python API now match what the package does.** The old package description showed calls that did not exist.
+
+### Added
+- **A judgment on every answer about a part**, over MCP, in the CLI and in Python: what the number may be used for (`benchmark`, `negotiate`, `compare_only`, `get_quote`), a sentence to repeat, the next step, and the claims it does not support. The rules are in the package, so a small model gives the same advice as a large one.
+- **`check_quote`** (CLI: `--quote`): is this supplier's price fair? The gap is compared with the model's own misses on unseen parts. Likely unit and currency mix-ups are named as such.
+- **`find_overpriced`** (CLI: `--screen`): which prices in a file deserve a call, most money first, with the number chance alone would flag.
+- **`find_similar_purchases`**: real purchases to back up an estimate.
+- **`p2predict.train` and `p2predict.PriceModel`**, a Python API that covers training, estimates, quotes, what-ifs, screening and saving.
+- **`predict_from_csv(output_path=...)`** saves every row to a new CSV.
+- **A supplier or material seen on fewer than five parts is pointed out.** A what-if resting on a single purchase used to be called solid.
+
+### Fixed
+- **A quote for a part you have bought before is no longer compared with a model that learned that part's price.** `check_quote` and `find_overpriced` both use the estimate from the folds that never saw the part, so they also agree about the same part, which they did not before.
+- **An RFQ of parts you already buy is no longer reported as your own price list.** The two are told apart by price as well as specs, so "about N would be by chance" comes back where it belongs.
+- **Screening works on models trained with `--engine search`.** They now carry out-of-fold estimates too (up to 20,000 rows); before, every part vouched for its own price and most planted overprices went unnoticed. Models saved by earlier versions can't know, and the summary says so.
+- **A spec named in another alphabet is no longer matched to the wrong column.** Name matching kept only `a-z0-9`, so `重量` became an empty key that matched whatever arrived next, and `Tol+` and `Tol-` both answered to `tol`. An ambiguous name is now reported as unknown.
+- **A model can no longer be checked on parts whose twins it was trained on.** With fewer distinct specs than folds, the blend fell back to plain row folds and still reported "every part was priced by models that had never seen its specs"; such a model called itself trustworthy at 2% error where the real error on a new part was 54%.
+- **A quote is no longer judged when a spec the model prices on was left out.** The estimate is then an average over every value that spec could have had, which made a fair price look unusual.
+- **A quote is judged against parts priced like it**, in the same price band the likely range uses, so a quote outside its own range is no longer called "normal" because cheaper parts scatter more.
+- **A negative estimate** (an additive model on a cheap part) no longer produces sentences like "1/-7 of the -21.84 your history points to": it asks for a quote.
+- **"nan" no longer appears in a sentence meant to be repeated**, and a spec with no value is left out of the drivers and of the questions for the supplier.
+- **`explain` no longer states a price the part's own judgment forbids.**
+- **`find_similar_purchases` no longer prints the model's price for a part the model can't price.**
+- **A what-if between two prices that may not be used is a comparison at most.**
+- **A spec column of int16, nullable `Int64`, `string` or `category`** reaches the model instead of being silently dropped; a date column passed as a spec is refused with the reason.
+- **The price being predicted can't also be a spec** — that model looked perfect and knew nothing.
+- **`--quote` and `--volume` refuse `nan` and `inf`**, `--screen` with `-p` or `--explain` is refused instead of ignored, `-o` into a missing folder is reported, and every input error reaches `--json` as a JSON document instead of a traceback.
+- **A quote written as "1.5k", "12 cents" or "12.4 per thousand" is refused** rather than read as 1.50, 12.00 and 12.40. A currency symbol or code is still fine.
+- **A half-empty spec column no longer drops rows from the screening of your own price list.**
+
+### Improved for small and local models
+- The server instructions are a short table of which tool answers which question. `model_id` can be left out when there is one model, spec names match regardless of case and spacing, a missing spec comes back as a question for the user, and errors say what to do next.
+
 ### Fixed
 - **The same spec gets the same price however it is spelled.** JSON `true` against a CSV's `True`, `8` against `8.0`, or "texas instruments" against "Texas Instruments" did not match the trained category, so the part was priced as an average one and could still be reported as in range. Values are now matched to the trained category first. A number with a unit ("20 pins") was silently treated as blank; it is now refused with a clear message, or flagged `unknown` when it sits in one row of a file.
 - **`what_if` no longer vouches for a supplier or a value the model has never seen.** It now returns the same `in_domain` block as `predict`, and that caps its verdict.

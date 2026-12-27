@@ -1,3 +1,4 @@
+import pytest
 """End-to-end CLI tests using Click's CliRunner.
 
 These complement the per-module unit tests by exercising the actual entry
@@ -184,18 +185,19 @@ def _parse_json(output):
     return json.loads(output[start:end + 1])
 
 
-def test_auto_mode_default_max_features_caps_at_six(tmp_path, monkeypatch):
+@pytest.mark.parametrize("engine, cap", [("search", 6), ("blend", 10)])
+def test_auto_mode_default_max_features(tmp_path, monkeypatch, engine, cap):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "models").mkdir()
     csv_path = _csv_with_ten_features(tmp_path)
     runner = CliRunner()
     result = runner.invoke(
         train_cli,
-        ["-i", csv_path, "-t", "Price", "-b", "fast", "--json"],
+        ["-i", csv_path, "-t", "Price", "-b", "fast", "--json", "--engine", engine],
     )
     assert result.exit_code == 0, result.output
     doc = _parse_json(result.output)
-    assert len(doc["features_selected"]) == 6
+    assert len(doc["features_selected"]) == cap
 
 
 def test_train_auto_writes_pdf_report_when_requested(tmp_path, monkeypatch, csv_path_clean):
@@ -292,7 +294,8 @@ def test_log_target_auto_records_skew_in_decision(
     runner = CliRunner()
     result = runner.invoke(
         train_cli,
-        ["-i", str(csv_path_clean), "-t", "Price", "-b", "fast", "--json"],
+        ["-i", str(csv_path_clean), "-t", "Price", "-b", "fast", "--json",
+         "--engine", "search"],
     )
     assert result.exit_code == 0, result.output
     doc = _parse_json(result.output)
@@ -395,8 +398,9 @@ def test_train_json_stdout_is_pure_json_with_nas(tmp_path, monkeypatch):
     assert doc["command"] == "train"
 
 
+@pytest.mark.parametrize("engine", ["search", "blend"])
 def test_train_auto_mode_handles_feature_nas_across_all_algorithms(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, engine
 ):
     """Auto mode compares ridge/random_forest/xgboost on the SAME NaN-bearing
     data. All three preprocessors must cope (impute or pass-through) so the
@@ -408,11 +412,16 @@ def test_train_auto_mode_handles_feature_nas_across_all_algorithms(
     result = runner.invoke(
         train_cli,
         ["-i", str(csv_path), "-t", "Price",
-         "-tf", "Weight,Region,Supplier,Size", "-b", "fast", "--json"],
+         "-tf", "Weight,Region,Supplier,Size", "-b", "fast", "--json",
+         "--engine", engine],
     )
     assert result.exit_code == 0, result.output
     doc = _parse_json(result.output)
-    assert set(doc["cv_scores"].keys()) == {"ridge", "random_forest", "xgboost"}
+    if engine == "blend":
+        assert doc["algorithm_selected"] == "blend"
+        assert sum(doc["blend_weights"].values()) == pytest.approx(1)
+    else:
+        assert set(doc["cv_scores"].keys()) == {"ridge", "random_forest", "xgboost"}
 
 
 def _heavy_tailed_parts(n=200, seed=0):
@@ -689,3 +698,44 @@ def test_batch_prediction_never_replaces_the_price_paid(
     after = pd.read_csv(batch)
     assert after["Price"].tolist() == parts["Price"].tolist()
     assert after["Price_predicted"].notna().all()
+
+
+# --- judgment, quotes and screening ----------------------------------------
+
+
+def _run_json(args):
+    result = CliRunner().invoke(predict_cli, [*args, "--json"])
+    return result.exit_code, _parse_json(result.output)
+
+
+PART = "Weight:10,Region:EU,Supplier:A"
+
+
+def test_inline_prediction_says_what_the_number_is_good_for(blend_file):
+    code, doc = _run_json(["-m", blend_file, "-p", PART])
+    assert code == 0 and doc["judgment"]["decision"] in ("benchmark", "negotiate")
+    code, doc = _run_json(["-m", blend_file, "-p", "Weight:10,Region:EU,Supplier:Nobody"])
+    assert code == 0 and doc["judgment"]["decision"] == "get_quote"
+
+
+def test_quote_on_the_command_line(blend_file):
+    _, doc = _run_json(["-m", blend_file, "-p", PART])
+    double = 2 * doc["predictions"][0]["prediction"]
+    _, doc = _run_json(["-m", blend_file, "-p", PART, "--quote", str(double), "--volume", "100"])
+    assert doc["quote"]["position"] == "unusually_high"
+    assert doc["quote"]["gap_per_year"] == pytest.approx(100 * double / 2, rel=1e-3)
+
+
+def test_screening_leaves_the_input_alone_and_never_overwrites(blend_file, tmp_path, blend_parts):
+    rfq = tmp_path / "rfq.csv"
+    blend_parts.head(30).assign(PN=range(30)).to_csv(rfq, index=False)
+    before, out = rfq.read_bytes(), tmp_path / "out.csv"
+    args = ["-m", blend_file, "-i", str(rfq), "--screen", "Price", "--id-column", "PN",
+            "-o", str(out)]
+    code, doc = _run_json(args)
+    assert code == 0 and doc["screening"]["n_parts"] == 30
+    assert rfq.read_bytes() == before and len(pd.read_csv(out)) == 30
+    code, doc = _run_json(args)
+    assert code == 1 and doc["error"]["code"] == "file_exists"
+    code, doc = _run_json(["-m", blend_file, "-i", str(rfq), "--quote", "3"])
+    assert code == 1 and doc["error"]["code"] == "bad_options"

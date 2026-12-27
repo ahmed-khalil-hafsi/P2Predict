@@ -11,6 +11,7 @@ from sklearn.model_selection import HalvingRandomSearchCV, TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from xgboost import XGBRegressor
 
+from p2predict.blend import BlendRegressor
 from p2predict.preprocessing import build_preprocessor, model_family_for
 
 ALGORITHMS = ("ridge", "random_forest", "xgboost")
@@ -272,6 +273,8 @@ def start_training(
 
 def extract_feature_importances(model, X_train):
     fit_pipeline = _inner_pipeline(model)
+    if isinstance(fit_pipeline, BlendRegressor):
+        return _blend_importances(model, X_train)
     preprocessor = fit_pipeline.named_steps["preprocessor"]
     estimator = fit_pipeline.named_steps["model"]
 
@@ -312,6 +315,19 @@ def extract_feature_importances(model, X_train):
         }
 
     return sorted(by_source.items(), key=lambda kv: kv[1], reverse=True)
+
+
+def _blend_importances(model, X):
+    """How far each spec typically moves the price, up or down: its mean
+    absolute contribution over (at most 100 of) the parts in ``X``. The same
+    numbers ``explain`` reports, so the two can't disagree."""
+    from p2predict.explain import explain_batch
+
+    if len(X) > 100:
+        X = X.sample(100, random_state=0)
+    rows = [e.contributions for e in explain_batch(model, X, background_X=X)]
+    share = {col: float(np.mean([abs(r[col]) for r in rows])) for col in rows[0]}
+    return sorted(share.items(), key=lambda kv: kv[1], reverse=True)
 
 
 def _linear_contribution_spread(preprocessor, X, coef, groups):

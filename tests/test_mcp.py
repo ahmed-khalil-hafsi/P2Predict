@@ -250,14 +250,16 @@ async def test_explain(model_id):
     assert len(expl["contributions"]) > 0
     total = sum(c["value"] for c in expl["contributions"])
     assert abs(total - (expl["prediction"] - expl["baseline"])) < 0.5
-    assert len(result["top_drivers"]) <= 3
-    # Business-facing view the agent quotes to a category manager.
-    assert "starting_point" in expl
-    assert expl["price_drivers"], "price_drivers must be populated"
-    top = expl["price_drivers"][0]
+    # Business-facing view the agent quotes to a category manager: at the top
+    # level, so there is one list of drivers and not two.
+    assert "price_drivers" not in expl and "dollar_attribution" not in expl
+    assert result["price_drivers"][0]["driver"] in result["say_to_user"]
+    assert "starting_point" in result
+    drivers = result["price_drivers"]
+    top = drivers[0]
     assert {"driver", "effect_dollars", "effect_pct"} <= set(top)
     # Sorted biggest-mover-first by absolute dollar effect.
-    effects = [abs(d["effect_dollars"] or 0.0) for d in expl["price_drivers"]]
+    effects = [abs(d["effect_dollars"] or 0.0) for d in drivers]
     assert effects == sorted(effects, reverse=True)
 
 

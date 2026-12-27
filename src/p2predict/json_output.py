@@ -30,7 +30,7 @@ Predict (``p2predict ... --json``)
         "log_target": bool,
         "features": [str, ...]
       },
-      "mode": "inline" | "batch" | "interactive",
+      "mode": "inline" | "batch" | "screen" | "interactive",
       "predictions": [             # one entry per input row
         {
           "input": {feature: value, ...},
@@ -74,6 +74,31 @@ Predict (``p2predict ... --json``)
         "interaction_is_material": bool,
         "base_interval": {"low": float, "high": float} | null,
         "cf_interval": {"low": float, "high": float} | null
+      },
+      "judgment": {                # with -p, and with -i --screen
+        "decision": "benchmark" | "negotiate" | "compare_only" | "get_quote",
+        "say_to_user": str, "next_step": str,
+        "never_say": [str, ...], "because": [str, ...]
+      },
+      "whatif_judgment": {...},    # the same block for the --whatif comparison
+      "quote": {                   # present when --quote PRICE was passed
+        "quote": float, "estimate": float | null, "gap": float | null,
+        "gap_pct": float | null, "position": str,
+        "this_far": int | null, "of": int,   # checked parts at least this far off
+        "gap_per_year": float,               # with --volume
+        "priced_without_this_part": bool,    # true when the model was trained on
+                                             # these specs, so the estimate came
+                                             # from folds that never saw them
+        "ask_the_supplier": [str, ...],      # when the quote is on the high side
+        "judgment": {...}, "low": float, "high": float, "in_domain": {...}
+      },
+      "screening": {               # present in screen mode (-i --screen COLUMN)
+        "n_parts": int, "worth_a_call": int, "expected_by_chance": int | null,
+        "already_bought": int,       # rows whose specs AND price are in the
+                                     # training file: your own price list
+        "check_units": int, "not_judged": int, "saved_to": str | null,
+        "parts": [{"id", "paid", "estimate", "low", "high", "over_pct",
+                   "money_over", "position", "this_far", "note"}, ...]
       },
       "batch": {                   # present in batch mode (-i)
         "csv_path": str,           # where predictions got written
@@ -127,8 +152,11 @@ Train (``p2predict-train ... --json``)
       ],
       "algorithm_selected": str,
       "log_target": bool,
-      "log_target_decision": str,        # "auto:skew=<value>" | "manual:on" | "manual:off"
-      "cv_scores": {algo: float, ...},   # auto-mode only
+      "log_target_decision": str,        # "auto:positive_price" | "auto:skew=<value>" |
+                                         # "manual:on" | "manual:off"
+      "cv_scores": {algo: float, ...},   # auto-mode with the search engine
+      "blend_weights": {member: float},  # auto-mode with the blend, adding up to 1
+      "assessment": {"verdict": str, "headline": str, ...},   # can it be trusted?
       "feature_importances": [
         {"feature": str, "importance": float},
         ...

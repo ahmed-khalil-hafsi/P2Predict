@@ -24,6 +24,9 @@ this project supports.
   Linear (Ridge, Lasso)     -> shap.LinearExplainer
       Closed form: phi_i = beta_i * (x_i - E[x_i]). Requires a background
       sample only to estimate E[x_i]; cost is O(F).
+  Blend (the default)       -> each of its models with its own exact explainer
+      below, then the same weighted sum as the prediction. Shapley values are
+      additive across models, so this is exact too.
   Trees  (RandomForest,     -> shap.TreeExplainer with feature_perturbation=
           XGBoost)             "tree_path_dependent" (Lundberg 2018).
       Exact Shapley values in O(T L D^2), no background sample required —
@@ -69,6 +72,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from sklearn.compose import TransformedTargetRegressor
+
+from p2predict.blend import BlendRegressor
 
 # Local-accuracy sanity-check tolerance. Floating-point + SHAP internals can
 # leave a tiny residual; anything bigger is a sign something is wrong with
@@ -383,27 +388,21 @@ def explain_batch(
         return []
 
     inner, is_log_target, inverse_func = _unwrap(model)
-    preprocessor = inner.named_steps["preprocessor"]
-    estimator = inner.named_steps["model"]
-    family = _detect_family(estimator)
+    if isinstance(inner, BlendRegressor):
+        members = [(pipeline, weight) for _, pipeline, weight in inner.members_]
+    else:
+        members = [(inner, 1.0)]
 
-    X_t = _to_dense_2d(preprocessor.transform(X))
-    bg_t = (
-        _to_dense_2d(preprocessor.transform(background_X))
-        if background_X is not None
-        else None
-    )
-
-    explainer = _build_explainer(estimator, family, bg_t)
-    sv = _shap_values(explainer, X_t)
-
-    baseline = _scalar_expected_value(explainer)
-    inner_preds = np.asarray(estimator.predict(X_t), dtype=float).ravel()
-
-    source_cols = list(X.columns)
-    groups = _source_column_groups(preprocessor, source_cols, sv.shape[1])
-    # One column-sum per source feature, vectorised across all rows.
-    rolled = {src: sv[:, idxs].sum(axis=1) for src, idxs in groups.items()}
+    # Shapley values add up across a weighted sum of models, so the blend's
+    # breakdown is the same weighted sum of its models' exact breakdowns.
+    baseline, inner_preds = 0.0, np.zeros(len(X))
+    rolled = {col: np.zeros(len(X)) for col in X.columns}
+    for pipeline, weight in members:
+        base, preds, by_source = _pipeline_shap(pipeline, X, background_X)
+        baseline += weight * base
+        inner_preds += weight * preds
+        for col, values in by_source.items():
+            rolled[col] = rolled.get(col, 0.0) + weight * values
 
     return [
         _finalize_explanation(
@@ -415,6 +414,31 @@ def explain_batch(
         )
         for i in range(len(X))
     ]
+
+
+def _pipeline_shap(pipeline, X, background_X):
+    """``(baseline, predictions, {source column: values per row})`` for one
+    fitted preprocessor + estimator, in the space the estimator predicts in."""
+    preprocessor = pipeline.named_steps["preprocessor"]
+    estimator = pipeline.named_steps["model"]
+    family = _detect_family(estimator)
+
+    X_t = _to_dense_2d(preprocessor.transform(X))
+    bg_t = (
+        _to_dense_2d(preprocessor.transform(background_X))
+        if background_X is not None
+        else None
+    )
+    explainer = _build_explainer(estimator, family, bg_t)
+    sv = _shap_values(explainer, X_t)
+    preds = np.asarray(estimator.predict(X_t), dtype=float).ravel()
+    groups = _source_column_groups(preprocessor, list(X.columns), sv.shape[1])
+    # One column-sum per source feature, vectorised across all rows.
+    return (
+        _scalar_expected_value(explainer),
+        preds,
+        {src: sv[:, idxs].sum(axis=1) for src, idxs in groups.items()},
+    )
 
 
 def explain_row(

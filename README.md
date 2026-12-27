@@ -50,6 +50,8 @@ P2Predict is **parametric price prediction**. It learns the fundamental pricing 
 - Learns from the prices you have actually paid and predicts what a similar part should cost.
 - Attributes that predicted price to each spec and to the supplier, so you can see what is moving the number.
 - Puts a calibrated likely-range on every estimate and flags where the data is too thin to trust.
+- Says what each number may be used for: a target, an opening position, a comparison, or nothing at all.
+- Checks a supplier's quote against that structure and says whether the gap is unusual or ordinary noise.
 - Improves as you give it more of your own purchase history.
 
 **What it does not do**
@@ -111,7 +113,11 @@ Walk in with every spec priced. Which features carry real cost, which premiums a
 
 ### RFQ triage: "Which of these 200 lines deserve a call?"
 
-Drop the whole RFQ on the agent. Every line gets a target and a range. The eight to fifteen lines that fall outside their range are the ones worth a phone call. The rest are routine. Your team spends the afternoon on what actually moves the number.
+Drop the whole RFQ on the agent. Every line is compared with what your own history says it should cost, and the lines priced unusually high for their specs come back as a call list, most money first. It also says how many of them chance alone would flag, so nobody mistakes a call list for a savings forecast.
+
+### Quote on the table: "Is $14.20 fair?"
+
+Give the agent the specs and the supplier's price. P2Predict compares the gap with how far off it normally is, so it can tell a real outlier from ordinary noise. You get the gap, how unusual it is, and the questions to put to the supplier. If the history can't answer, it says so and tells you to get a second quote.
 
 ## It tells you how much to trust the number
 
@@ -151,7 +157,9 @@ And on the 30 parts held back from training, entirely unseen by the model, predi
 
 **You don't use P2Predict; your agent does.** It speaks to **any AI agent** through a standard connector — Claude, GPT, or a local model — so your category managers never learn a new tool. They ask the assistant they already use, and it runs the analysis for them. This is agentic-first: there is no dashboard and no app, the interface is the agent you already have.
 
-Under the hood, P2Predict is two layers. A **math layer** trains on your spend, predicts the price, attributes it spec by spec, and puts a calibrated range on every estimate — the defensible statistics. A **judgment layer** sits on top and steers the conversation: which analysis to run, when to stop and ask you for more data, and whether a result is solid enough to quote or needs a real RFQ first. It's what keeps a weaker agent from overstating a number it shouldn't.
+Under the hood, P2Predict is two layers. A **math layer** trains on your spend, predicts the price, attributes it spec by spec, and puts a calibrated range on every estimate — the defensible statistics. By default it blends a price formula with two kinds of tree model, weighs them on your own data, and checks itself on every part you have.
+
+A **judgment layer** sits on top and decides what each number may be used for: set a target, open a negotiation, compare options only, or get a real quote. The rules live in P2Predict, not in the agent, and every answer arrives with the sentence to say, the next step to take and the claims it does not support. A small, cheap model that simply repeats them gives sound advice, and an unknown supplier or a one-off purchase never turns into a confident price.
 
 Everything runs **on your own machine**. Your purchasing data is your most sensitive commercial asset, so P2Predict never uploads it and no third party trains on it. Pair it with a local model to keep the whole loop offline, or with a cloud agent if you prefer; either way your raw spend stays put, with no data-residency conversation to have with legal.
 
@@ -173,7 +181,7 @@ Each one leads with results, shows where to trust them, and points to exactly wh
 Yes — including for for-profit companies. Any organization can use P2Predict internally for its own operations, procurement, and benchmarking at no cost. No seats, no trial period, no sales call. A commercial license is only needed if you use it to serve third-party clients (consulting or advisory work) or embed it in a paid product or service.
 
 **How reliable are the numbers?**
-Every estimate comes with a range, not just a number, and the range is honest about how thin your data is: wide where history is sparse, tight where it's deep. On the public case studies, predictions land within roughly 16% of the actual price half the time, and within 73% nine times in ten. That's the model showing its work, not asking you to trust it blind.
+Every estimate comes with a range, not just a number, and the range is honest about how thin your data is: wide where history is sparse, tight where it's deep. On the public case studies, predictions land within roughly 16% of the actual price half the time, and within 73% nine times in ten. Where a price list buys the same specs again and again, it reports accuracy on specs that are genuinely new to it as well — usually the less flattering of the two figures, and the one that matters when you price the next part. That's the model showing its work, not asking you to trust it blind.
 
 **Does my data ever leave my machine?**
 No. P2Predict trains and predicts entirely on your own machine. The only thing that leaves is whatever your AI agent normally sends to its own model. Pair it with a local model to keep that offline too.

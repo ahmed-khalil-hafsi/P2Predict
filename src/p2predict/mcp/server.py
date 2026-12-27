@@ -7,8 +7,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime
+import functools
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,105 +19,44 @@ from mcp.server.fastmcp import FastMCP
 
 from p2predict.mcp.registry import ModelRegistry, safe_filename_part
 
-# NOTE: the "INTERPRETING OUTPUT" rules below are a condensed, self-contained
-# mirror of "The interpretation rules" in .claude/skills/p2predict/SKILL.md.
-# The SKILL.md version is the canonical, fuller teaching (it also covers the
-# CLI/Python surface and feature engineering); this copy exists because
-# non-Claude clients never see the skill and the server must stand alone.
-# If you change a rule here, update SKILL.md too (and vice versa).
+# Kept short on purpose. A small model forgets the middle of a long brief, so the
+# rules that need judgment live in ``judgment.py`` and arrive with each answer;
+# this text only says which tool to use and how to use what comes back.
 mcp = FastMCP(
     "P2Predict",
-    instructions=(
-        "P2Predict is a parametric price/cost benchmarking toolkit for "
-        "procurement. The person you are helping is almost always a "
-        "category manager or buyer, NOT a data scientist — they do not know "
-        "what a 'feature', 'target', 'leakage', or 'log-target' is. Your job "
-        "is to do that thinking for them and explain results in plain "
-        "procurement language ('this supplier adds $0.72', not 'feature "
-        "importance 0.4').\n"
-        "\n"
-        "SPEAK BUSINESS, NOT STATISTICS. Never say these words to the user — "
-        "translate every one:\n"
-        "  • 'SHAP' / 'attribution' / 'contribution' -> 'what's driving the "
-        "price' (the JSON gives you `price_drivers` and `starting_point` "
-        "already in dollars and percent — quote those).\n"
-        "  • 'log-target' -> 'I'm modelling on a percentage scale so the likely-"
-        "range never goes negative on cheap parts'.\n"
-        "  • 'R²' / 'p-value' / 'residual bias' / 'feature importance' -> use the "
-        "computed verdicts instead: every quality block carries a `headline` and "
-        "per-band / per-feature `say_to_user` sentence written in plain words. "
-        "Quote those; do not read raw metrics aloud.\n"
-        "  • 'feature' / 'target' -> 'spec' / 'the price'.\n"
-        "The raw statistical keys stay in the JSON for your reasoning — just "
-        "don't surface their names to a category manager.\n"
-        "\n"
-        "DISCOVER & ANALYSE: use list_models to find trained models, then "
-        "predict, explain, predict_interval, or what_if on parts. Use "
-        "get_model_quality to judge whether a model is trustworthy before "
-        "quoting its numbers. Lead with its computed `verdict`: 'trustworthy' "
-        "(benchmark against it), 'usable' (unbiased but modest — relative "
-        "comparisons and benchmarks only, not a single-part appraisal), "
-        "'unreliable' (reads materially high or low — relative comparisons "
-        "only, never an absolute target), or 'insufficient_data'/'unknown' "
-        "(too little data to judge — treat metrics as indicative). It also "
-        "returns per-price-band reliability and per-feature signal strength "
-        "as computed flags.\n"
-        "\n"
-        "'unknown' is a MEASURED bound, not a shrug: `bias_resolution_pct` is "
-        "the smallest systematic error that holdout could have detected, so "
-        "the honest line to the user is 'we can rule out an error bigger than "
-        "about X%, but not prove it runs even'. Never upgrade 'unknown' to "
-        "'trustworthy' because the accuracy looks good — a small holdout "
-        "cannot tell an even-handed model from one reading 10% high.\n"
-        "\n"
-        "BUILD A MODEL: do NOT call `train` directly on a user's CSV first. "
-        "Call `propose_training_plan` first, relay its plain_summary and "
-        "questions_for_the_user to the user, and only call `train` after they "
-        "confirm. If you do call `train` directly, it applies the same safe "
-        "defaults as the plan (it screens out target-leakage, ID-like and "
-        "single-value columns and recommends a log-target for price/cost "
-        "targets) and reports them in `warnings` — surface those warnings to "
-        "the user.\n"
-        "\n"
-        "INTERPRETING OUTPUT (this is where the value is — apply every time):\n"
-        "1. log-target: prices/costs are multiplicative; a log-target keeps "
-        "intervals positive and makes SHAP read as percentages. Recommend it "
-        "for any price/cost target — don't trust 'auto' to catch it.\n"
-        "2. SHAP has an axiom check (baseline +/x contributions = prediction); "
-        "if it fails the explanation is unsound. Sign-check contributions: a "
-        "counterintuitive sign on a LOW-importance feature means that feature "
-        "is under-sampled, not that the world is upside-down — lean on the "
-        "high-importance, correctly-signed drivers.\n"
-        "3. The interval width is the per-part trust signal. A wide band — or "
-        "a lower bound at/below $0 on an additive model — means 'I'm unsure "
-        "here; get a quote, don't benchmark.' Always show the interval, not "
-        "just the point estimate, when the user will act on the number.\n"
-        "3b. CHECK `in_domain` BEFORE QUOTING ANY NUMBER. It answers the "
-        "question that comes first — was this part answerable at all? A "
-        "'out_of_domain' part sits outside the data the model was built on, so "
-        "BOTH the estimate and its likely-range are unreliable, however tight "
-        "the band looks; relay `in_domain.say_to_user` and tell the user to get "
-        "a quote. The commonest case is a supplier or material never in the "
-        "data: the model prices it as the catalog average, NOT as that "
-        "supplier — never present that number as the supplier's price. "
-        "'unknown' means the model doesn't record its range, so the check "
-        "couldn't run — that is not an all-clear. On batch calls read "
-        "`out_of_domain_rows`: one bad line in a 200-line BOM is invisible "
-        "otherwise.\n"
-        "4. Judge a model by how far it runs high or low, not R2 alone: a "
-        "modest-R2 but even-handed model is more trustworthy for procurement "
-        "than a higher-R2 biased one. What counts is the SIZE of the offset "
-        "(`typical_bias_pct`, flagged past +/-5%), not whether it is "
-        "statistically detectable — a big enough holdout makes any offset "
-        "detectable, including commercially irrelevant ones.\n"
-        "5. Before quoting a finding to a stakeholder, check its feature's "
-        "importance — a finding resting on a 1-2% feature is a hypothesis, not "
-        "a number to negotiate against.\n"
-        "\n"
-        "Never present a single high-value part's point estimate as a final "
-        "appraisal — use the model to set the target and find the lever, then "
-        "get a real quote for the decision."
-    ),
+    instructions="""\
+P2Predict tells a buyer what a part should cost, from their own past purchases.
+
+PICK THE TOOL BY THE QUESTION
+- "What should this cost?" -> predict
+- "Is this quote fair?" (they have a price) -> check_quote
+- "Which of these prices are too high?" (a file with prices) -> find_overpriced
+- "What should these cost?" (a file without prices) -> predict_from_csv
+- "Why does it cost that?" -> explain
+- "What if we change the supplier or a spec?" -> what_if
+- "What did we pay for similar parts?" -> find_similar_purchases
+- "Can I trust this?" -> get_model_quality
+- "Learn from this file" -> propose_training_plan, ask the user, then train
+- Don't know the model -> list_models
+
+USE THE ANSWER LIKE THIS
+1. Every answer has a sentence called say_to_user. Repeat it. You may translate
+   it, but keep the numbers and the caution in it.
+2. If there is a judgment, do its next_step and never claim what never_say lists.
+3. If decision is get_quote, do not give the user a price to use. Say they need a
+   quote. Never upgrade a decision because the number looks precise.
+4. If there is an error, follow what_to_do. If it has ask_the_user, ask that.
+   Never invent a spec, a price, a volume or a model name.
+5. Give the likely range with every price.
+
+SPEAK LIKE A BUYER. Say "spec", "price", "what drives the price", "likely range".
+Never say SHAP, R², p-value, residual, log-target, feature importance or
+conformal. Never say a supplier is overcharging: say the price is high for its
+specs and ask why.
+
+The figures are what the user has paid for similar parts, not what a part costs to
+make, and not a price anyone is offering.
+""",
 )
 
 def _compute_server_build() -> dict:
@@ -167,8 +108,16 @@ def _get_registry() -> ModelRegistry:
     return _registry
 
 
-def _error(code: str, message: str) -> str:
-    return json.dumps({"error": {"code": code, "message": message}})
+class _Problem(Exception):
+    """A failure the agent can act on: what went wrong and what to do now."""
+
+    def __init__(self, code: str, message: str, **extra):
+        super().__init__(message)
+        self.code, self.message, self.extra = code, message, extra
+
+
+def _error(code: str, message: str, **extra) -> str:
+    return json.dumps({"error": {"code": code, "message": message, **extra}})
 
 
 def _ok(data: dict) -> str:
@@ -177,619 +126,637 @@ def _ok(data: dict) -> str:
     return to_json(data)
 
 
+def _answers(fn):
+    """Turn a tool's failures into an error the agent can act on. Nothing a
+    caller sends may surface as a traceback or stop the server."""
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        try:
+            return _ok(await fn(*args, **kwargs))
+        except _Problem as e:
+            return _error(e.code, e.message, **e.extra)
+        except Exception as e:
+            return _error("internal_error", f"{type(e).__name__}: {e}")
+    return run
+
+
+def _open_model(model_id: str | None):
+    """``(model_id, PriceModel)``. An agent that leaves the ID out, or gets its
+    case wrong, still gets the model when there is only one it can mean."""
+    from p2predict.price_model import PriceModel
+
+    registry = _get_registry()
+    if model_id:
+        try:
+            return model_id, PriceModel(registry.load(model_id))
+        except FileNotFoundError:
+            pass
+    infos = registry.scan()
+    if model_id:
+        wanted = str(model_id).strip().removesuffix(".model").lower()
+        same = [i for i in infos if i.model_id.lower() == wanted]
+    else:
+        same = infos
+    if len(same) == 1:
+        found = same[0].model_id
+        return found, PriceModel(registry.load(found))
+    if not infos:
+        raise _Problem(
+            "model_not_found", "There is no trained model yet.",
+            what_to_do="Ask the user for a CSV of past purchases, then call "
+                       "propose_training_plan.",
+        )
+    raise _Problem(
+        "model_not_found",
+        f"No model '{model_id}' found." if model_id else "Several models exist. Name one.",
+        what_to_do="Call again with one of these model_id values. Pick the one "
+                   "whose specs fit the user's part.",
+        models=[{"model_id": i.model_id, "estimates": i.target, "from_specs": i.features}
+                for i in infos[:20]],
+    )
+
+
+def _read_part(model, features: dict | None):
+    """The part as the model reads it, plus the specs it had no use for. A spec
+    left out entirely comes back as a question to put to the user."""
+    part, ignored = model.match_names(features or {})
+    missing = [f for f in model.features if f not in part]
+    if missing:
+        questions = [f"What is {model.describe_spec(f)}?" for f in missing]
+        raise _Problem(
+            "missing_feature",
+            f"Missing: {missing}. This model needs {model.features}.",
+            ask_the_user=questions,
+            what_to_do="Ask the user these questions. Do not guess a value. If "
+                       "the user doesn't know one, send null for it — unless the "
+                       "spec's own values include one that means unknown, which "
+                       "is the better answer because the model has priced it.",
+            **({"not_used": ignored} if ignored else {}),
+        )
+    try:
+        return model.table(part), ignored
+    except ValueError as e:
+        raise _Problem("bad_value", str(e),
+                       what_to_do="Send plain numbers without units.") from None
+
+
+def _read_csv(path_text: str, model=None):
+    from p2predict.input_checks import read_parts_csv
+
+    path = Path(path_text).expanduser()
+    if not path.exists():
+        raise _Problem("file_not_found", f"CSV not found: {path_text}",
+                       what_to_do="Ask the user for the full path of the file.")
+    if path.suffix.lower() in (".xlsx", ".xls", ".xlsm"):
+        raise _Problem("not_a_csv", f"{path.name} is an Excel workbook.",
+                       what_to_do="Ask the user to save the sheet as CSV.")
+    try:
+        return read_parts_csv(str(path), text_columns=model.categories if model else ())
+    except Exception as e:
+        raise _Problem("csv_read_error", str(e)) from None
+
+
+def _new_file(path_text: str) -> Path:
+    """Where to write a CSV. The path comes from an agent, so it must not be able
+    to replace a file the user cares about."""
+    path = Path(path_text).expanduser()
+    if path.suffix.lower() != ".csv":
+        raise _Problem("bad_output_path", "output_path must end in .csv")
+    if path.exists():
+        raise _Problem("file_exists", f"'{path}' already exists.",
+                       what_to_do="Pick another name.")
+    if not path.parent.is_dir():
+        raise _Problem("bad_output_path", f"There is no folder {path.parent}.")
+    return path
+
+
+def _plain_number(value, what: str) -> float:
+    """A price typed as 12.4, "12.40", "$12.40" or "12.40 EUR".
+
+    Only a currency symbol or code may stand next to the number. A comma is
+    refused, because 1,234 is two different prices depending on the country, and
+    so is any other word: "1.5k", "12 cents" and "12.4 per thousand" all mean
+    something the caller must resolve before asking, not a price to guess at.
+    """
+    if value is None:
+        raise _Problem("missing_quote", f"No {what} was given.",
+                       ask_the_user=[f"What is the {what}, per piece?"])
+    if isinstance(value, bool):
+        raise _Problem("bad_quote", f"Can't read '{value}' as a {what}.",
+                       what_to_do="Send a plain number such as 1234.50.")
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        # A currency symbol or a three-letter code, but never a sign: "-5" is
+        # not a price with a dash in front of it.
+        money = r"[^\w\s+-]{1,3}|[A-Za-z]{3}"
+        match = re.fullmatch(
+            rf"\s*(?:{money})?\s*(\d+(?:\.\d+)?)\s*(?:{money})?\s*", str(value)
+        )
+        if not match:
+            raise _Problem(
+                "bad_quote", f"Can't read '{value}' as a {what}.",
+                what_to_do="Send a plain number such as 1234.50, per piece and in "
+                           "one currency. If the user said something like '1.5k' "
+                           "or 'per thousand', ask them what one piece costs.",
+            )
+        number = float(match.group(1))
+    if not 0 < number < float("inf"):
+        raise _Problem("bad_quote", f"The {what} must be a number above zero.")
+    return number
+
+
+def _check_coverage(coverage) -> None:
+    if coverage is not None and not 1 <= coverage <= 99:
+        raise _Problem("bad_coverage", "coverage must be between 1 and 99")
+
+
+# The trust word an interval carries can't be better than the decision for the
+# part: a tight range from a model that runs 20% high is still a wrong range.
+_TRUST_FOR = {"benchmark": "trust", "negotiate": "caution",
+              "compare_only": "quote", "get_quote": "quote"}
+
+
+def _limited(interval: dict, judged: dict) -> dict:
+    from p2predict.domain import cap_reliability
+
+    status = judged["in_domain"]["status"]
+    capped = cap_reliability(interval["reliability"], status)
+    if capped != interval["reliability"] or status == "out_of_domain":
+        return {**interval, "reliability": capped, "capped_by": "in_domain",
+                "say_to_user": judged["in_domain"]["say_to_user"]}
+    allowed = _TRUST_FOR[judged["judgment"]["decision"]]
+    order = ("trust", "caution", "quote")
+    if order.index(allowed) > order.index(interval["reliability"]):
+        return {**interval, "reliability": allowed, "limited_by": "judgment",
+                "say_to_user": judged["judgment"]["say_to_user"]}
+    return interval
+
+
+def _answer(model_id: str, model, judged: dict, ignored=()) -> dict:
+    """The part of a reply every single-part tool shares, judgment first."""
+    from p2predict.judgment import usable_range
+
+    out = {
+        "judgment": judged["judgment"],
+        "model_id": model_id,
+        "target": model.target,
+        "prediction": judged["estimate"],
+        "likely_range": usable_range(judged["estimate"], judged["low"], judged["high"]),
+        "in_domain": judged["in_domain"],
+    }
+    if ignored:
+        out["not_used"] = list(ignored)
+        out["not_used_note"] = (
+            "The model doesn't know these, so they did not affect the price. Tell the user."
+        )
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
 
 @mcp.tool()
-async def list_models(include_internal: bool = False) -> str:
-    """List all trained P2Predict models in the configured models directory.
+@_answers
+async def list_models(include_internal: bool = False) -> dict:
+    """List the trained price models. Call this first.
 
-    Call this first to discover which models are available. Each model carries
-    a plain `say_to_user` line, its target, and its specs. Lead with
-    `say_to_user`; do NOT read out raw fields like algorithm or R² (and never
-    the words 'SHAP', 'log-target', 'R²') to a category manager. Pass
-    include_internal=true only when you need the algorithm name / R² / log-target
-    flag for your own reasoning.
+    Pick the model whose specs fit the user's part, and use its `model_id` in the
+    other tools. If there is only one model you can leave `model_id` out there.
+    Each entry has a `say_to_user` line saying what it estimates and how far to
+    trust it. No models? Ask for a CSV and call propose_training_plan.
 
-    The response also carries a `server` block (version + git short-SHA + source
-    path) identifying the build this server process loaded — useful to confirm a
-    code change actually took effect (MCP servers are long-lived; a stale process
-    serves old code until restarted).
+    include_internal adds statistics for developers. Don't read them to a buyer.
+    The `server` block says which build is running.
     """
     registry = _get_registry()
     infos = await asyncio.to_thread(registry.scan)
-    return _ok({
+    return {
         "server": _SERVER_BUILD,
         "models_dir": str(registry.models_dir),
         "models": [info.to_dict(include_internal=include_internal) for info in infos],
-    })
-
-
-@mcp.tool()
-async def get_model_info(model_id: str, include_internal: bool = False) -> str:
-    """Get detailed information about a specific model.
-
-    Returns a plain `say_to_user` line, the target, and the model's specs with
-    their types (Numerical/Categorical) and allowed categories — everything you
-    need to build a predict/explain call. Use it to understand what inputs a
-    model expects. Lead with `say_to_user`; do NOT surface algorithm / R² /
-    log-target (or the words 'SHAP', 'log-target', 'R²') to the user. Pass
-    include_internal=true for those raw fields when you need them to reason.
-    """
-    registry = _get_registry()
-    try:
-        info = await asyncio.to_thread(registry.get_info, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
-    return _ok(info.to_dict(include_internal=include_internal))
-
-
-@mcp.tool()
-async def predict(model_id: str, features: dict) -> str:
-    """Predict the target value (e.g. price) for a single part.
-
-    Pass the model_id from list_models and a dictionary of feature values
-    matching the model's expected features. Example:
-    {"Weight": 15, "Region": "EU", "Supplier": "A"}
-
-    Returns an `in_domain` block alongside the prediction — read it before you
-    quote the number. 'out_of_domain' means the part sits outside the data the
-    model was built on (an unseen supplier, a spec far past anything observed),
-    so the estimate isn't reliable no matter how confident it looks; quote
-    `in_domain.say_to_user` and point the user at a real quote.
-    """
-    registry = _get_registry()
-    try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
-
-    from p2predict.mcp.conversions import features_to_dataframe
-    from p2predict.model_utils import extract_feature_info, inner_pipeline
-
-    pipeline = inner_pipeline(loaded["model"])
-    feature_types, categories = extract_feature_info(pipeline)
-    try:
-        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
-    except ValueError as e:
-        return _error("missing_feature", str(e))
-
-    preds = await asyncio.to_thread(loaded["model"].predict, df)
-    from p2predict.domain import check_part, training_domain
-
-    return _ok({
-        "model_id": model_id,
-        "target": loaded.get("target_feature"),
-        "prediction": float(preds[0]),
-        "input": features,
-        "in_domain": check_part(df.iloc[0].to_dict(), training_domain(loaded)),
-    })
-
-
-@mcp.tool()
-async def predict_batch(
-    model_id: str,
-    rows: list[dict],
-    with_explanation: bool = False,
-    coverage: int | None = None,
-) -> str:
-    """Predict the target value for multiple parts at once.
-
-    More efficient than calling predict repeatedly. Pass a list of
-    feature dictionaries, one per part. Returns one prediction per row.
-
-    Optionally enriches every row with the same views the single-part tools
-    give, so you don't have to fan out to explain / predict_interval:
-      - coverage (1-99): adds a likely-price range per row (conformal interval)
-        when the model carries calibration data; read `interval.reliability`
-        and `interval.say_to_user` per row exactly as predict_interval does.
-        Left None (default) for plain point predictions.
-      - with_explanation: adds the per-row price drivers (same `explanation`
-        shape as explain). Surface the high-importance, correctly-signed
-        drivers in dollars/percent; never say 'SHAP' to a category manager.
-    """
-    registry = _get_registry()
-    try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
-
-    if coverage is not None and not (1 <= coverage <= 99):
-        return _error("bad_coverage", "coverage must be between 1 and 99")
-
-    from p2predict.mcp.conversions import rows_to_dataframe
-    from p2predict.model_utils import (
-        explanation_to_dict,
-        extract_feature_info,
-        inner_pipeline,
-        interval_to_dicts,
-    )
-
-    pipeline = inner_pipeline(loaded["model"])
-    feature_types, categories = extract_feature_info(pipeline)
-    try:
-        df = rows_to_dataframe(rows, loaded["features"], feature_types, categories)
-    except ValueError as e:
-        return _error("missing_feature", str(e))
-
-    preds = await asyncio.to_thread(loaded["model"].predict, df)
-    from p2predict.domain import check_part, training_domain
-
-    domain = training_domain(loaded)
-    rows_out = [
-        {"input": row, "prediction": float(p),
-         "in_domain": check_part(seen, domain)}
-        for row, seen, p in zip(rows, df.to_dict("records"), preds)
-    ]
-
-    result: dict[str, Any] = {
-        "model_id": model_id,
-        "target": loaded.get("target_feature"),
-        "predictions": rows_out,
     }
-    # A BOM is where this matters most: one unseen supplier in 200 lines is
-    # invisible unless it is counted for the caller.
-    flagged = sum(r["in_domain"]["status"] == "out_of_domain" for r in rows_out)
-    if flagged:
-        result["out_of_domain_rows"] = flagged
-        result["out_of_domain_note"] = (
-            f"{flagged} of {len(rows_out)} part(s) fall outside what the model "
-            "has seen — read their `in_domain.say_to_user` before quoting those "
-            "numbers."
-        )
 
-    if coverage is not None:
-        calibration = loaded.get("calibration")
-        if not calibration or not calibration.get("residuals"):
-            return _error(
-                "no_calibration",
-                "This model has no calibration data, so no likely-range can be "
-                "produced. Retrain with P2Predict v0.5+, or call predict_batch "
-                "without coverage for point predictions.",
-            )
-        from p2predict import predict_interval as pi_fn
 
-        intervals = await asyncio.to_thread(
-            pi_fn, loaded["model"], df, calibration, coverage=coverage / 100.0
-        )
-        from p2predict.domain import cap_reliability
+@mcp.tool()
+@_answers
+async def get_model_info(model_id: str = "", include_internal: bool = False) -> dict:
+    """The specs one model needs, with their types and known values.
 
-        for row_out, iv in zip(rows_out, interval_to_dicts(intervals)):
-            status = row_out["in_domain"]["status"]
-            capped = cap_reliability(iv["reliability"], status)
-            if capped != iv["reliability"]:
-                iv["reliability"] = capped
-                iv["say_to_user"] = row_out["in_domain"]["say_to_user"]
-                iv["capped_by"] = "in_domain"
-            row_out["interval"] = iv
-        result["coverage_pct"] = coverage
+    Use it to see what to ask the user before calling predict or check_quote.
+    include_internal adds statistics for developers. Don't read them to a buyer.
+    """
+    model_id, _ = await asyncio.to_thread(_open_model, model_id)
+    info = await asyncio.to_thread(_get_registry().get_info, model_id)
+    return info.to_dict(include_internal=include_internal)
 
-    if with_explanation:
-        from p2predict import explain_batch
 
-        background = loaded.get("background_sample")
+@mcp.tool()
+@_answers
+async def predict(model_id: str = "", features: dict | None = None) -> dict:
+    """What should this part cost? One part, one estimate with its likely range.
+
+    features: the part's specs, e.g. {"Weight": 15, "Region": "EU", "Supplier": "A"}.
+    Send null for a spec the user doesn't know. Never invent one.
+
+    Read `judgment` first. Repeat `judgment.say_to_user` to the user, do
+    `judgment.next_step`, and don't claim anything in `judgment.never_say`.
+    `judgment.decision` is how much the number can carry: 'benchmark' (a target),
+    'negotiate' (an opening), 'compare_only' (options, not levels), 'get_quote'
+    (don't use the number).
+
+    The user already has a price from a supplier? Use check_quote instead.
+    """
+    def work():
+        mid, model = _open_model(model_id)
+        X, ignored = _read_part(model, features)
+        return {**_answer(mid, model, model._judged(X)[0], ignored), "input": features}
+
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+@_answers
+async def check_quote(
+    model_id: str = "", features: dict | None = None,
+    quote: float | str | None = None, annual_volume: float | None = None,
+) -> dict:
+    """Is this quote fair? Use it whenever the user has a supplier's price.
+
+    quote: the price for one piece, as a plain number, in the currency and unit of
+    the purchase history. annual_volume (optional) turns the gap into money a year.
+
+    Don't compare a quote with predict yourself: this tool compares the gap with
+    how far off the model normally is, so it knows a real outlier from ordinary
+    noise. `position` is 'unusually_high', 'high_side', 'in_line', 'low_side',
+    'unusually_low', 'check_units' (probably another unit or currency),
+    'too_few_to_say' or 'cannot_judge'.
+
+    Repeat `judgment.say_to_user`, do `judgment.next_step`, and pass on
+    `ask_the_supplier` when it is there. Never say the supplier is overcharging:
+    a high price can have a reason the data doesn't show.
+    """
+    price = _plain_number(quote, "quote")
+    if annual_volume is not None:
+        annual_volume = _plain_number(annual_volume, "yearly volume")
+
+    def work():
+        mid, model = _open_model(model_id)
+        X, ignored = _read_part(model, features)
+        found = model.check_quote(X, price, annual_volume=annual_volume)
+        base = _answer(mid, model, {
+            "judgment": found["judgment"], "estimate": found["estimate"],
+            "low": found["low"] if found["estimate"] is not None else None,
+            "high": found["high"], "in_domain": found["in_domain"],
+        }, ignored)
+        base["estimate"] = base.pop("prediction")
+        return {**base, **{k: v for k, v in found.items() if k not in ("low", "high")}}
+
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+@_answers
+async def find_overpriced(
+    model_id: str = "", csv_path: str = "", price_column: str = "",
+    id_column: str | None = None, volume_column: str | None = None,
+    top_n: int = 15, output_path: str | None = None,
+) -> dict:
+    """Which of these parts deserve a call? Screens a whole file of prices.
+
+    csv_path: a file with the specs and a price per part: an RFQ, a price list or
+    past purchases. price_column: the column with the price quoted or paid.
+    id_column: the part number, so the user can find the part. volume_column:
+    yearly quantity, to rank by money instead of by price.
+
+    Returns the parts to call about, most money first, not the whole file. Give
+    output_path (a new .csv file) to save every row. Repeat
+    `judgment.say_to_user`. It says how many flags chance alone would produce:
+    this is a list of questions, not a list of savings.
+    """
+    def work():
+        mid, model = _open_model(model_id)
+        data = _read_csv(csv_path, model)
+        columns = list(data.columns)
+        price = price_column or (model.target if model.target in columns else "")
+        for name in (price, id_column, volume_column):
+            if name is not None and name not in columns:
+                raise _Problem(
+                    "unknown_column", f"The file has no column '{name}'.",
+                    columns=columns,
+                    what_to_do="Use one of these columns. If it isn't obvious which "
+                               "one is the price, ask the user.",
+                )
+        target_file = _new_file(output_path) if output_path else None
         try:
-            explanations = await asyncio.to_thread(
-                explain_batch, loaded["model"], df, background_X=background
+            table, summary = model.find_overpriced(
+                data, price, id_column=id_column, volume_column=volume_column
             )
         except ValueError as e:
-            return _error("explain_error", str(e))
-        for row_out, expl in zip(rows_out, explanations):
-            row_out["explanation"] = explanation_to_dict(expl)
-
-    return _ok(result)
-
-
-@mcp.tool()
-async def explain(model_id: str, features: dict, top_n: int = 3) -> str:
-    """Explain what is driving a part's predicted price, spec by spec.
-
-    Returns a business-ready view to quote directly — `starting_point` (the
-    baseline price every part starts from) and `price_drivers` (each spec /
-    supplier's effect in BOTH dollars and percent, biggest mover first) — plus
-    the underlying technical attribution for your own reasoning. top_n controls
-    how many top drivers are highlighted (default 3).
-
-    Reading it for the user: the explanation carries an axiom check
-    (baseline +/x contributions = prediction); if it fails the explanation is
-    unsound. SIGN-CHECK the drivers against intuition — a counterintuitive
-    sign (e.g. "more cells -> cheaper") on a LOW-importance driver means that
-    spec is under-sampled, not that the world is upside-down. Quote the
-    high-importance, correctly-signed drivers; flag the rest as noise. State
-    effects in the user's terms ("this supplier adds $0.72" / "+18%") — never
-    say "SHAP", "contribution", or "baseline" to a category manager.
-    """
-    registry = _get_registry()
-    try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
-
-    from p2predict import explain as explain_fn, top_drivers
-    from p2predict.mcp.conversions import features_to_dataframe
-    from p2predict.model_utils import (
-        explanation_to_dict,
-        extract_feature_info,
-        inner_pipeline,
-    )
-
-    pipeline = inner_pipeline(loaded["model"])
-    feature_types, categories = extract_feature_info(pipeline)
-    try:
-        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
-    except ValueError as e:
-        return _error("missing_feature", str(e))
-
-    background = loaded.get("background_sample")
-    try:
-        expl = await asyncio.to_thread(
-            explain_fn, loaded["model"], df, background_X=background
-        )
-    except ValueError as e:
-        return _error("explain_error", str(e))
-
-    drivers = top_drivers(expl, n=top_n)
-    # For log-target models expl.prediction is the inner model's output in LOG
-    # space (it satisfies baseline + sum(contributions) = prediction there).
-    # The user-facing prediction must be in price space and match predict() /
-    # predict_batch(), so surface predicted_price for log-target models.
-    user_prediction = (
-        expl.predicted_price
-        if expl.log_target and expl.predicted_price is not None
-        else expl.prediction
-    )
-    return _ok({
-        "model_id": model_id,
-        "target": loaded.get("target_feature"),
-        "prediction": float(user_prediction),
-        "explanation": explanation_to_dict(expl),
-        "top_drivers": [{"feature": f, "value": float(v)} for f, v in drivers],
-    })
-
-
-@mcp.tool()
-async def predict_interval(
-    model_id: str, features: dict, coverage: int = 90
-) -> str:
-    """Predict with a likely range (conformal prediction interval).
-
-    For a 90% interval, about 9 in 10 similar parts fall within the range.
-    coverage is an integer 1-99 (default 90). Requires a model trained with
-    P2Predict v0.5+ (which stores calibration data).
-
-    Reading it for the user: the band WIDTH is the per-part trust signal, and
-    the payload computes it for you — `interval.reliability`
-    ('trust' | 'caution' | 'quote') and a plain `interval.say_to_user` sentence
-    you can quote directly. A tight band = predict with confidence; a very wide
-    band — or a lower bound at/below $0 on an additive (non-log) model — means
-    "get a quote, don't benchmark." Always surface the range, not just the point
-    estimate, when the user will act on the number.
-    """
-    registry = _get_registry()
-    try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
-
-    calibration = loaded.get("calibration")
-    if not calibration or not calibration.get("residuals"):
-        return _error(
-            "no_calibration",
-            "This model has no calibration data. Retrain with P2Predict v0.5+ "
-            "to enable prediction intervals.",
-        )
-
-    from p2predict import predict_interval as pi_fn
-    from p2predict.mcp.conversions import features_to_dataframe
-    from p2predict.model_utils import (
-        extract_feature_info,
-        inner_pipeline,
-        interval_to_dicts,
-    )
-
-    pipeline = inner_pipeline(loaded["model"])
-    feature_types, categories = extract_feature_info(pipeline)
-    try:
-        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
-    except ValueError as e:
-        return _error("missing_feature", str(e))
-
-    if not (1 <= coverage <= 99):
-        return _error("bad_coverage", "coverage must be between 1 and 99")
-
-    try:
-        intervals = await asyncio.to_thread(
-            pi_fn, loaded["model"], df, calibration, coverage=coverage / 100.0
-        )
-    except ValueError as e:
-        return _error("interval_error", str(e))
-
-    ir = intervals[0]
-    from p2predict.domain import cap_reliability, check_part, training_domain
-
-    in_domain = check_part(df.iloc[0].to_dict(), training_domain(loaded))
-    interval = interval_to_dicts(intervals)[0]
-    # The interval verdict grades the model's price segment, not the part --
-    # under a log-target the prediction cancels out of the width ratio, so an
-    # extrapolated part can price into a better-sampled band and come back
-    # NARROWER than a legitimate one. The domain check is what catches that.
-    capped = cap_reliability(interval["reliability"], in_domain["status"])
-    if capped != interval["reliability"]:
-        interval["reliability"] = capped
-        interval["say_to_user"] = in_domain["say_to_user"]
-        interval["capped_by"] = "in_domain"
-    return _ok({
-        "model_id": model_id,
-        "target": loaded.get("target_feature"),
-        "prediction": float(ir.prediction),
-        "interval": interval,
-        "coverage_pct": coverage,
-        "in_domain": in_domain,
-    })
-
-
-@mcp.tool()
-async def what_if(
-    model_id: str,
-    features: dict,
-    changes: dict,
-    coverage: int | None = 90,
-) -> str:
-    """Compare a base scenario with a counterfactual where features change.
-
-    Returns a plain `summary` to quote directly (does the change add or save,
-    how many dollars, what percent, old vs. new price), plus both predictions,
-    the delta, and per-driver attribution of each change for your reasoning.
-    Answers "what if we switch from supplier A to B?" Set coverage to null to
-    skip intervals.
-
-    `summary.reliability` grades how far to trust the DIRECTION of the move —
-    'trust' | 'caution' | 'quote' — with a plain `summary.say_to_user` line to
-    quote. It fires when the changed spec is thinly sampled, or when the swing
-    is driven by knock-on effects rather than the change itself (a `quote` here
-    means the number is unstable — relay the caution, don't present the
-    direction as fact). It flags instability, not a wrong domain sign, so still
-    sign-check a 'trust' result against intuition.
-    """
-    registry = _get_registry()
-    try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
-
-    from p2predict import what_if as whatif_fn
-    from p2predict.mcp.conversions import features_to_dataframe
-    from p2predict.model_utils import (
-        extract_feature_info,
-        inner_pipeline,
-        whatif_to_dict,
-    )
-
-    pipeline = inner_pipeline(loaded["model"])
-    feature_types, categories = extract_feature_info(pipeline)
-    try:
-        df = features_to_dataframe(features, loaded["features"], feature_types, categories)
-    except ValueError as e:
-        return _error("missing_feature", str(e))
-
-    for key in changes:
-        if key not in feature_types:
-            return _error(
-                "bad_whatif",
-                f"Cannot change '{key}': not a training feature. "
-                f"Valid features: {list(feature_types.keys())}",
-            )
-
-    # Read the new values the same way as the base part's.
-    try:
-        changed = features_to_dataframe(
-            {**features, **changes}, loaded["features"], feature_types, categories
-        )
-    except ValueError as e:
-        return _error("bad_whatif", str(e))
-    changes = {key: changed.iloc[0][key] for key in changes}
-
-    calibration = loaded.get("calibration") if coverage else None
-    background = loaded.get("background_sample")
-    cov = (coverage / 100.0) if coverage else 0.90
-
-    # Feature importances drive the direction-reliability verdict on the
-    # result. Best-effort: if they can't be extracted, the verdict is simply
-    # omitted rather than failing the what-if.
-    from p2predict.training import extract_feature_importances
-
-    importances = None
-    if background is not None:
-        try:
-            importances = extract_feature_importances(loaded["model"], background)
-        except Exception:
-            importances = None
-
-    try:
-        result = await asyncio.to_thread(
-            whatif_fn,
-            loaded["model"],
-            df,
-            changes,
-            feature_types,
-            background_X=background,
-            calibration=calibration,
-            coverage=cov,
-            feature_importances=importances,
-        )
-    except ValueError as e:
-        return _error("whatif_error", str(e))
-
-    from p2predict.domain import cap_reliability, check_part, training_domain
-
-    whatif = whatif_to_dict(result)
-    # A move is only as good as its weaker end: a supplier the model has never
-    # seen is priced as the average one, which says nothing about that supplier.
-    domain = training_domain(loaded)
-    before = check_part(df.iloc[0].to_dict(), domain)
-    after = check_part(changed.iloc[0].to_dict(), domain)
-    in_domain = before if before["status"] == "out_of_domain" else after
-    if in_domain["status"] == "in_domain":
-        in_domain = before
-    summary = whatif["summary"]
-    capped = cap_reliability(
-        summary.get("reliability", "quote"), in_domain["status"]
-    )
-    if capped != summary.get("reliability") or in_domain["status"] == "out_of_domain":
-        summary["reliability"] = capped
-        summary["say_to_user"] = in_domain["say_to_user"]
-        summary["capped_by"] = "in_domain"
-    return _ok({
-        "model_id": model_id,
-        "target": loaded.get("target_feature"),
-        "whatif": whatif,
-        "in_domain": in_domain,
-    })
-
-
-@mcp.tool()
-async def predict_from_csv(
-    model_id: str,
-    csv_path: str,
-    with_explanation: bool = False,
-    coverage: int | None = None,
-) -> str:
-    """Batch-predict from a CSV file on the local filesystem.
-
-    The file-based sibling of predict_batch — use it when the user drops a
-    spreadsheet of parts. Reads csv_path, predicts every row, and returns one
-    prediction per row (point estimates by default).
-
-    The same opt-in enrichments as predict_batch apply per row:
-      - coverage (1-99): adds a likely-price range per row (conformal interval)
-        with its `interval.reliability` / `interval.say_to_user` read. Requires
-        a model with calibration data; an explicit coverage on an uncalibrated
-        model returns a no_calibration error. Left None (default) for plain
-        point predictions.
-      - with_explanation: adds the per-row price drivers (same `explanation`
-        shape as explain). State drivers in dollars/percent; never say 'SHAP'
-        to a category manager.
-    """
-    registry = _get_registry()
-    try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
-
-    from p2predict.input_checks import read_parts_csv
-    from p2predict.model_utils import (
-        coerce_features,
-        explanation_to_dict,
-        extract_feature_info,
-        inner_pipeline,
-        interval_to_dicts,
-    )
-
-    pipeline = inner_pipeline(loaded["model"])
-    feature_types, categories = extract_feature_info(pipeline)
-
-    path = Path(csv_path)
-    if not path.exists():
-        return _error("file_not_found", f"CSV not found: {csv_path}")
-
-    try:
-        df = read_parts_csv(csv_path, text_columns=categories)
-    except Exception as e:
-        return _error("csv_read_error", str(e))
-
-    model_features = loaded["features"]
-    missing = [f for f in model_features if f not in df.columns]
-    if missing:
-        return _error(
-            "missing_feature",
-            f"CSV is missing columns: {missing}. Expected: {model_features}",
-        )
-
-    X = coerce_features(df[model_features].copy(), feature_types, categories)
-
-    preds = await asyncio.to_thread(loaded["model"].predict, X)
-
-    from p2predict.domain import check_part, training_domain
-
-    domain = training_domain(loaded)
-    # Judge each part on what the model was given, after spelling fixes.
-    as_seen = X.to_dict("records")
-    rows_out: list[dict] = []
-    for i in range(len(X)):
-        row_input = {f: df[f].iloc[i] for f in model_features}
-        row_data: dict[str, Any] = {
-            "input": row_input,
-            "prediction": float(preds[i]),
-            "in_domain": check_part(as_seen[i], domain),
+            raise _Problem("missing_feature", str(e), columns=columns) from None
+        first = table[table["position"].eq("unusually_high")].head(max(1, min(top_n, 50)))
+        out = {
+            "judgment": summary.pop("judgment"), "model_id": mid, **summary,
+            "call_about": [
+                {"id": r["id"], "price": r["paid"], "estimate": r["estimate"],
+                 "over_pct": round(r["over_pct"], 0),
+                 ("money_over_per_year" if volume_column else "over_per_piece"):
+                     r["money_over"]}
+                for r in first.to_dict("records")
+            ],
+            "check_units_on": table.loc[
+                table["position"].eq("check_units"), "id"].head(10).tolist(),
+            "not_judged_examples": [
+                {"id": r["id"], "why": r["note"]}
+                for r in table[table["position"].eq("cannot_judge")].head(5).to_dict("records")
+            ],
         }
-        rows_out.append(row_data)
+        if target_file:
+            from p2predict.input_checks import write_parts_csv
 
-    result: dict[str, Any] = {
-        "model_id": model_id,
-        "target": loaded.get("target_feature"),
-        "csv_path": csv_path,
-        "n_rows": len(X),
-        "predictions": rows_out,
-    }
-    flagged = sum(r["in_domain"]["status"] == "out_of_domain" for r in rows_out)
-    if flagged:
-        result["out_of_domain_rows"] = flagged
-        result["out_of_domain_note"] = (
-            f"{flagged} of {len(rows_out)} part(s) fall outside what the model "
-            "has seen — read their `in_domain.say_to_user` before quoting those "
-            "numbers."
+            write_parts_csv(table, str(target_file), data.attrs["csv_format"])
+            out["saved_to"] = str(target_file)
+        return out
+
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+@_answers
+async def find_similar_purchases(
+    model_id: str = "", features: dict | None = None, csv_path: str | None = None,
+    n: int = 5,
+) -> dict:
+    """What did we pay for parts like this? Real purchases to back up an estimate.
+
+    Looks in the file the model was trained on, or in csv_path. Buyers and
+    suppliers trust a real purchase more than a model, so use this when a number
+    is about to be used in a negotiation. Repeat `say_to_user`.
+    """
+    def work():
+        mid, model = _open_model(model_id)
+        X, _ = _read_part(model, features)
+        history = _read_csv(csv_path, model) if csv_path else None
+        try:
+            found = model.similar_purchases(X, history, n=max(1, min(n, 25)))
+        except ValueError as e:
+            raise _Problem("no_history", str(e)) from None
+        return {"say_to_user": found.pop("say_to_user"), "model_id": mid, **found}
+
+    return await asyncio.to_thread(work)
+
+
+# Rows returned in full. Beyond this a reply fills a small model's memory.
+_MAX_ROWS_IN_REPLY = 50
+
+
+def _batch(mid, model, X, shown_inputs, with_explanation, coverage) -> tuple[dict, list]:
+    """Rows of predict_batch and predict_from_csv, and the judgment of every row."""
+    from p2predict.model_utils import explanation_to_dict, interval_to_dicts
+
+    _check_coverage(coverage)
+    calibration = model.data.get("calibration")
+    if coverage is not None and not (calibration and calibration.get("residuals")):
+        raise _Problem(
+            "no_calibration",
+            "This model can't give a likely range.",
+            what_to_do="Train it again, or call without coverage.",
         )
-
+    judged = model._judged(X)
+    n_show = min(len(X), _MAX_ROWS_IN_REPLY)
+    rows = []
+    for i in range(n_show):
+        row = {
+            "row": i + 1, "input": shown_inputs[i], "prediction": judged[i]["estimate"],
+            "decision": judged[i]["judgment"]["decision"],
+            "in_domain": judged[i]["in_domain"],
+        }
+        rows.append(row)
     if coverage is not None:
-        if not (1 <= coverage <= 99):
-            return _error("bad_coverage", "coverage must be between 1 and 99")
-        calibration = loaded.get("calibration")
-        if not calibration or not calibration.get("residuals"):
-            return _error(
-                "no_calibration",
-                "This model has no calibration data, so no likely-range can be "
-                "produced. Retrain with P2Predict v0.5+, or call "
-                "predict_from_csv without coverage for point predictions.",
-            )
-        from p2predict import predict_interval as pi_fn
-
-        intervals = await asyncio.to_thread(
-            pi_fn, loaded["model"], X, calibration, coverage=coverage / 100.0
-        )
-        from p2predict.domain import cap_reliability
-
-        for i, iv in enumerate(interval_to_dicts(intervals)):
-            status = rows_out[i]["in_domain"]["status"]
-            capped = cap_reliability(iv["reliability"], status)
-            if capped != iv["reliability"]:
-                iv["reliability"] = capped
-                iv["say_to_user"] = rows_out[i]["in_domain"]["say_to_user"]
-                iv["capped_by"] = "in_domain"
-            rows_out[i]["interval"] = iv
-        result["coverage_pct"] = coverage
-
+        ranges = interval_to_dicts(model.predict_interval(X.head(n_show), coverage / 100))
+        for row, interval, judgment in zip(rows, ranges, judged):
+            row["interval"] = _limited(interval, judgment)
     if with_explanation:
         from p2predict import explain_batch
 
-        background = loaded.get("background_sample")
-        try:
-            explanations = await asyncio.to_thread(
-                explain_batch, loaded["model"], X, background_X=background
-            )
-        except ValueError as e:
-            return _error("explain_error", str(e))
-        for i, expl in enumerate(explanations):
-            rows_out[i]["explanation"] = explanation_to_dict(expl)
+        for row, expl in zip(rows, explain_batch(
+            model.data["model"], X.head(n_show),
+            background_X=model.data.get("background_sample"),
+        )):
+            row["explanation"] = explanation_to_dict(expl)
 
-    return _ok(result)
+    counts = {d: sum(j["judgment"]["decision"] == d for j in judged) for d in _TRUST_FOR}
+    good = counts["benchmark"] + counts["negotiate"]
+    say = f"{good} of {len(judged)} estimates are good enough to take into a conversation."
+    if counts["compare_only"]:
+        say += f" {counts['compare_only']} only serve to compare options."
+    if counts["get_quote"]:
+        say += f" {counts['get_quote']} need a real quote."
+    out: dict[str, Any] = {
+        "say_to_user": say, "decisions": counts, "model_id": mid,
+        "target": model.target, "n_rows": len(X), "predictions": rows,
+    }
+    if coverage is not None:
+        out["coverage_pct"] = coverage
+    outside = sum(j["in_domain"]["status"] == "out_of_domain" for j in judged)
+    if outside:
+        out["out_of_domain_rows"] = outside
+        out["out_of_domain_note"] = (
+            f"{outside} of {len(judged)} part(s) are unlike anything the model has seen. "
+            "Don't quote those numbers."
+        )
+    if n_show < len(X):
+        out["rows_not_shown"] = len(X) - n_show
+    return out, judged
+
+
+@mcp.tool()
+@_answers
+async def predict_batch(
+    model_id: str = "", rows: list[dict] | None = None,
+    with_explanation: bool = False, coverage: int | None = None,
+) -> dict:
+    """What should these parts cost? For a handful of parts typed in the chat.
+
+    rows: one dict of specs per part. For a file use predict_from_csv; for a file
+    that already has prices use find_overpriced. Each row has a `decision` (see
+    predict): don't quote a number whose decision is 'get_quote'. coverage (1-99)
+    adds a likely range per row, with_explanation what drives each price.
+    """
+    def work():
+        mid, model = _open_model(model_id)
+        if not rows:
+            raise _Problem("empty_rows", "No parts were given.")
+        parts = []
+        for i, row in enumerate(rows):
+            try:
+                parts.append(_read_part(model, row)[0])
+            except _Problem as e:
+                e.message = f"Part {i + 1}: {e.message}"
+                raise
+        import pandas as pd
+
+        return _batch(mid, model, pd.concat(parts, ignore_index=True), rows,
+                      with_explanation, coverage)[0]
+
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+@_answers
+async def predict_from_csv(
+    model_id: str = "", csv_path: str = "", with_explanation: bool = False,
+    coverage: int | None = None, output_path: str | None = None,
+) -> dict:
+    """What should the parts in this file cost? For a file without prices.
+
+    Shows the first 50 rows. Give output_path (a new .csv file) to save every row
+    with its estimate, likely range and decision. If the file already has prices
+    to judge, use find_overpriced. Each row has a `decision` (see predict): don't
+    quote a number whose decision is 'get_quote'.
+    """
+    def work():
+        mid, model = _open_model(model_id)
+        data = _read_csv(csv_path, model)
+        target_file = _new_file(output_path) if output_path else None
+        try:
+            X = model.table(data, strict=False)
+        except ValueError as e:
+            raise _Problem("missing_feature", str(e), columns=list(data.columns)) from None
+        if X.empty:
+            raise _Problem("empty_rows", "The file has no parts in it.")
+        out, judged = _batch(mid, model, X, X.to_dict("records"), with_explanation, coverage)
+        out["csv_path"] = csv_path
+        if target_file:
+            from p2predict.input_checks import write_parts_csv
+
+            saved = data.copy()
+            saved[f"{model.target}_estimate"] = [j["estimate"] for j in judged]
+            saved[f"{model.target}_low"] = [j["low"] for j in judged]
+            saved[f"{model.target}_high"] = [j["high"] for j in judged]
+            saved["decision"] = [j["judgment"]["decision"] for j in judged]
+            write_parts_csv(saved, str(target_file), data.attrs["csv_format"])
+            out["saved_to"] = str(target_file)
+        elif "rows_not_shown" in out:
+            out["to_get_every_row"] = "Call again with output_path set to a new .csv file."
+        return out
+
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+@_answers
+async def explain(model_id: str = "", features: dict | None = None, top_n: int = 3) -> dict:
+    """Why does this part cost that? What each spec adds or takes off.
+
+    Repeat `say_to_user`; it names the biggest drivers with their effect. The full
+    list is in `price_drivers`, in money and in percent. A driver that
+    points the wrong way with a small effect is noise from thin data: leave it
+    out. Never say 'SHAP', 'contribution' or 'baseline' to a buyer.
+    """
+    def work():
+        from p2predict.judgment import drivers_sentence
+        from p2predict.model_utils import explanation_to_dict
+
+        mid, model = _open_model(model_id)
+        X, ignored = _read_part(model, features)
+        judged = model._judged(X)[0]
+        expl = model.explain(X)
+        view = explanation_to_dict(expl)
+        part = X.iloc[0].to_dict()
+        for driver in view["price_drivers"]:
+            driver["value"] = part.get(driver["driver"])
+        return {
+            "say_to_user": drivers_sentence(
+                view["price_drivers"][:max(1, top_n)], view["starting_point"],
+                judged["estimate"], judged["in_domain"],
+                judged["judgment"]["decision"],
+            ),
+            **_answer(mid, model, judged, ignored),
+            "starting_point": view["starting_point"],
+            "price_drivers": view["price_drivers"],
+            # The raw numbers, for a caller that checks the arithmetic. Never
+            # quote these key names to a buyer.
+            "explanation": {
+                k: view[k] for k in
+                ("baseline", "prediction", "log_target", "contributions", "residual")
+            },
+        }
+
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+@_answers
+async def predict_interval(
+    model_id: str = "", features: dict | None = None, coverage: int = 90
+) -> dict:
+    """The likely price range at a chosen certainty. predict already gives 9 in 10.
+
+    Use it only when the user asks for another certainty: coverage=50 is the range
+    half of such parts fall in. Repeat `interval.say_to_user`. The decision in
+    `judgment` is always based on the 9-in-10 range, so asking for a narrower
+    range can't make a weak number look strong.
+    """
+    def work():
+        from p2predict.model_utils import interval_to_dicts
+
+        mid, model = _open_model(model_id)
+        X, ignored = _read_part(model, features)
+        _check_coverage(coverage)
+        calibration = model.data.get("calibration")
+        if not calibration or not calibration.get("residuals"):
+            raise _Problem("no_calibration", "This model can't give a likely range.",
+                           what_to_do="Train it again from the purchase history.")
+        judged = model._judged(X)[0]
+        [interval] = interval_to_dicts(model.predict_interval(X, coverage / 100))
+        return {
+            **_answer(mid, model, judged, ignored),
+            "interval": _limited(interval, judged), "coverage_pct": coverage,
+        }
+
+    return await asyncio.to_thread(work)
+
+
+@mcp.tool()
+@_answers
+async def what_if(
+    model_id: str = "", features: dict | None = None, changes: dict | None = None,
+    coverage: int | None = 90,
+) -> dict:
+    """What would change if we changed a spec or the supplier?
+
+    features: the part today. changes: only what is different, e.g.
+    {"Supplier": "B"}. Repeat `judgment.say_to_user`; it has the direction, the
+    money and the caveat. Call this instead of calling predict twice: it also
+    checks whether the data can support the comparison at all.
+    """
+    def work():
+        mid, model = _open_model(model_id)
+        X, _ = _read_part(model, features)
+        _check_coverage(coverage)
+        try:
+            result = model.what_if(X, changes or {}, coverage and coverage / 100)
+        except ValueError as e:
+            raise _Problem(
+                "bad_whatif", str(e), can_change=model.features,
+                what_to_do="Change one of these specs. If the user asked about "
+                           "something else, tell them the model can't price it.",
+            ) from None
+        return {
+            **model.judge_what_if(X, changes, result), "model_id": mid,
+            "target": model.target,
+        }
+
+    return await asyncio.to_thread(work)
 
 
 def _prepare_training_data(
     csv_path: str, target: str, outlier_policy: str, feature_outlier_policy: str,
-    features: list[str] | None = None, max_features: int = 6,
-    allow_leaky: bool = False,
+    features: list[str] | None = None, max_features: int | None = None,
+    allow_leaky: bool = False, algorithm: str = "auto", log_target: str = "auto",
 ) -> dict:
     """Load a training CSV, pick the specs and apply the outlier policies,
     exactly as `train` does. `propose_training_plan` runs the same steps so the
@@ -801,6 +768,7 @@ def _prepare_training_data(
     be reported nor drop rows."""
     import pandas as pd
 
+    from p2predict.engine import spec_limit
     from p2predict.feature_selection import choose_training_features
     from p2predict.outliers import (
         apply_feature_outlier_policy,
@@ -828,7 +796,10 @@ def _prepare_training_data(
     data, price_outliers = apply_outlier_policy(data, target, policy=outlier_policy)
 
     choice = choose_training_features(
-        data, target, features, max_features=max_features, allow_leaky=allow_leaky,
+        data, target, features, allow_leaky=allow_leaky,
+        max_features=max_features or spec_limit(
+            data[target], engine=algorithm, log_target_mode=log_target
+        ),
     )
     numeric_specs = [
         c for c in choice.selected if pd.api.types.is_numeric_dtype(data[c])
@@ -947,7 +918,7 @@ def _price_outlier_warning(target: str, block: dict) -> str | None:
 async def propose_training_plan(
     csv_path: str,
     target: str,
-    max_features: int = 6,
+    max_features: int | None = None,
     outlier_policy: str = "warn",
     feature_outlier_policy: str = "warn",
 ) -> str:
@@ -955,8 +926,7 @@ async def propose_training_plan(
 
     Call this first whenever a user wants to build a should-cost / pricing
     model. It reads the CSV, decides what it would predict, which columns it
-    would use as specs, which it would leave out (and why — target leakage,
-    dates, ID-like columns), and whether the target should use a log-target.
+    would use as specs, and which it would leave out and why.
     It also reports suspicious prices (`price_outliers`, with CSV lines) and
     missing values (`missing_values`). It trains nothing and writes nothing.
 
@@ -1014,8 +984,8 @@ async def propose_training_plan(
             )
         if positive and recommend_log_target == "on":
             questions.append(
-                "I'll model this on a percentage scale (log-target) so the "
-                "likely-range never goes negative on cheap parts. Sound good?"
+                "Are all prices per piece and in one currency? A few prices per "
+                "100, or in another currency, would spoil the estimates."
             )
         for flagged in outlier_report["extreme_magnitude"]:
             questions.append(flagged["say_to_user"])
@@ -1081,7 +1051,7 @@ async def train(
     log_target: str = "auto",
     outlier_policy: str = "warn",
     feature_outlier_policy: str = "warn",
-    max_features: int = 6,
+    max_features: int | None = None,
     allow_leaky_features: bool = False,
 ) -> str:
     """Train a new P2Predict model from a local CSV file.
@@ -1103,36 +1073,28 @@ async def train(
         are reported in `missing_values`.
       - Requested features with the same value in every row are left out
         with a note; they can't move the price.
-      - For a strictly-positive (price/cost) target where the automatic skew
-        test leaves the log-target off, the result recommends log_target="on".
 
-    algorithm: "auto" (default), "ridge", "random_forest", or "xgboost".
-    budget: "fast" (default) or "thorough".
-    log_target: "auto" (default), "on", or "off". Use "on" for prices.
+    Leave algorithm, budget and log_target alone unless the user asks: the
+    defaults are the best tested settings. algorithm: "auto", "blend", "search",
+    "ridge", "random_forest" or "xgboost". budget: "fast" or "thorough".
+    log_target: "auto", "on" or "off".
     allow_leaky_features: set True only to override the leakage guard and
         train on an explicitly-requested feature that looks like leakage.
     """
     registry = _get_registry()
 
     def _do_train() -> dict:
-        from p2predict import auto_train, Serialize_Trained_Model
-        from p2predict.trained_model_io import save_new_model
+        from p2predict.engine import fit_price_model
         from p2predict.feature_selection import find_leaky_features
-        from p2predict.intervals import compute_calibration_residuals
-        from p2predict.model_evals import evaluate_model
-        from p2predict.prepare_data import prepare_data
-        from p2predict.training import (
-            extract_feature_importances,
-            resolve_log_target,
-            start_training,
-        )
+        from p2predict.model_evals import evaluate_estimates
+        from p2predict.trained_model_io import save_new_model
 
         # Same chooser as the CLI and propose_training_plan: auto-selection
         # never picks a leakage, ID-like or single-value column.
         prepared = _prepare_training_data(
             csv_path, target, outlier_policy, feature_outlier_policy,
             features=features, max_features=max_features,
-            allow_leaky=allow_leaky_features,
+            allow_leaky=allow_leaky_features, algorithm=algorithm, log_target=log_target,
         )
         data = prepared["data"]
         uncapped_data = prepared["uncapped_data"]
@@ -1183,77 +1145,27 @@ async def train(
         training_data = (
             uncapped_data.loc[data.index, data.columns] if winsorize_features else data
         )
-        X_train, X_test, y_train, y_test, num_cols, cat_cols = prepare_data(
-            training_data, selected, target
+        fitted = fit_price_model(
+            training_data, selected, target, engine=algorithm, budget=budget,
+            log_target_mode=log_target, winsorize_features=winsorize_features,
+            source_csv=str(Path(csv_path).expanduser().resolve()),
         )
-
-        log_target_override, log_target_decision = resolve_log_target(
-            y_train, mode=log_target
-        )
-
-        # Prices/costs are multiplicative: a log-target keeps intervals strictly
-        # positive and makes SHAP read as percentages. The skew-based "auto"
-        # test under-fires on samples that happen to look symmetric, so for a
-        # strictly-positive target left additive by auto, recommend "on".
-        if (
-            log_target == "auto"
-            and not log_target_override
-            and bool((y_train > 0).all())
-        ):
+        algo, log_t = fitted.algorithm, fitted.log_target
+        # Prices are multiplicative. The skew-based "auto" test of the classic
+        # engine under-fires on samples that happen to look symmetric.
+        if log_target == "auto" and not log_t and bool((training_data[target] > 0).all()):
             warnings.append(
-                "Target is strictly positive (price/cost-like) but the automatic "
-                "skew test left the log-target OFF, so intervals are additive and "
-                "can go negative on cheap parts. Consider re-training with "
-                "log_target=\"on\" for percentage-based, always-positive intervals."
+                "Likely ranges could go below zero on cheap parts with these "
+                "settings. Train again with log_target=\"on\" to prevent that."
             )
-
-        scores: dict = {}
-        if algorithm == "auto":
-            model, algo, scores, log_t = auto_train(
-                X_train, y_train, num_cols, cat_cols,
-                budget=budget, log_target=log_target_override,
-                winsorize_features=winsorize_features,
-            )
-        else:
-            model, _, log_t = start_training(
-                X_train, y_train, num_cols, cat_cols, algorithm,
-                budget=budget, tune=(budget == "thorough"),
-                log_target=log_target_override,
-                winsorize_features=winsorize_features,
-            )
-            algo = algorithm
-
-        mae, r2, p_value, rmse = evaluate_model(X_test, y_test, model)
-
-        background_n = min(100, len(X_train))
-        background_sample = (
-            X_train.sample(n=background_n, random_state=0).reset_index(drop=True)
-            if background_n > 0
-            else None
+        mae, r2, p_value, rmse = evaluate_estimates(
+            fitted.checked_actual, fitted.checked_estimate
         )
-        calibration = compute_calibration_residuals(model, X_test, y_test)
-        from p2predict.domain import numeric_domain_from_frame
-
-        y_pred_test = model.predict(X_test)
-
-        model_metadata = Serialize_Trained_Model(
-            algo, selected, target, model, r2,
-            log_target=log_t,
-            background_sample=background_sample,
-            calibration=calibration,
-            feature_domain=numeric_domain_from_frame(X_train),
-        )
-        model_metadata["holdout_y_test"] = y_test.tolist()
-        model_metadata["holdout_y_pred"] = y_pred_test.tolist()
-
-        try:
-            importances = extract_feature_importances(model, X_train)
-            importances_block = [
-                {"feature": k, "importance": float(v)} for k, v in importances
-            ]
-        except Exception:
-            importances = None
-            importances_block = []
+        model_metadata = fitted.metadata()
+        importances_block = [
+            {"feature": k, "importance": float(v)} for k, v in fitted.importances or []
+        ]
+        report = _quality_report_for(model_metadata)
 
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         stem = f"{algo}_{safe_filename_part(target)}_{timestamp}"
@@ -1266,13 +1178,18 @@ async def train(
         quality_label = r2_quality_label(r2)
 
         return {
+            "say_to_user": report["assessment"]["headline"],
+            "next_step": (
+                "Tell the user this, and any warnings. Then price a part with "
+                "predict, or screen their price list with find_overpriced."
+            ),
             "model_id": model_id,
             "model_path": str(model_path),
             "algorithm": algo,
             "target": target,
             "features": selected,
             "log_target": bool(log_t),
-            "log_target_decision": log_target_decision,
+            "log_target_decision": fitted.log_target_decision,
             "evaluation": {
                 "r2": float(r2),
                 "mae": float(mae),
@@ -1280,11 +1197,11 @@ async def train(
                 "residual_bias_p_value": float(p_value),
                 "quality_label": quality_label,
             },
-            "cv_scores": {k: float(v) for k, v in scores.items()} if scores else {},
+            ("blend_weights" if algo == "blend" else "cv_scores"): fitted.scores,
             "feature_importances": importances_block,
             "rows_loaded": rows_loaded,
             "rows_used": len(data),
-            "calibration_size": calibration.get("n_calibration"),
+            "calibration_size": fitted.calibration.get("n_calibration"),
             "excluded_leaky_features": leaky,
             "feature_data_quality": feature_quality,
             "price_outliers": price_outliers,
@@ -1310,15 +1227,10 @@ def _quality_report_for(
 ) -> dict:
     """Build the structured quality report for a loaded model (shared by
     get_model_quality and generate_report). Raises ValueError('no_holdout_data')."""
+    from p2predict.price_model import PriceModel
     from p2predict.quality import build_quality_report
-    from p2predict.training import extract_feature_importances
 
-    try:
-        importances = extract_feature_importances(
-            loaded["model"], loaded.get("background_sample")
-        )
-    except Exception:
-        importances = None
+    importances = PriceModel(loaded).importances()
     return build_quality_report(
         loaded, importances,
         include_holdout=include_holdout, include_metrics=include_metrics,
@@ -1327,7 +1239,7 @@ def _quality_report_for(
 
 @mcp.tool()
 async def get_model_quality(
-    model_id: str, include_holdout: bool = False, include_metrics: bool = False
+    model_id: str = "", include_holdout: bool = False, include_metrics: bool = False
 ) -> str:
     """Structured, agent-readable model-quality report — the JSON form of the PDF.
 
@@ -1367,9 +1279,10 @@ async def get_model_quality(
     """
     registry = _get_registry()
     try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
+        model_id, model = await asyncio.to_thread(_open_model, model_id)
+    except _Problem as e:
+        return _error(e.code, e.message, **e.extra)
+    loaded = model.data
 
     try:
         report = await asyncio.to_thread(
@@ -1389,7 +1302,7 @@ async def get_model_quality(
 
 @mcp.tool()
 async def generate_report(
-    model_id: str,
+    model_id: str = "",
     output_path: str | None = None,
 ) -> str:
     """Generate a procurement-style model-quality PDF report (3 pages).
@@ -1407,9 +1320,10 @@ async def generate_report(
     """
     registry = _get_registry()
     try:
-        loaded = await asyncio.to_thread(registry.load, model_id)
-    except FileNotFoundError as e:
-        return _error("model_not_found", str(e))
+        model_id, model = await asyncio.to_thread(_open_model, model_id)
+    except _Problem as e:
+        return _error(e.code, e.message, **e.extra)
+    loaded = model.data
 
     import numpy as np
 
@@ -1445,15 +1359,9 @@ async def generate_report(
         import matplotlib
         matplotlib.use("agg")
         from p2predict import plotting
-        from p2predict.model_utils import inner_pipeline
-        from p2predict.training import extract_feature_importances
+        from p2predict.price_model import PriceModel
 
-        try:
-            importances = extract_feature_importances(
-                loaded["model"], loaded.get("background_sample")
-            )
-        except Exception:
-            importances = None
+        importances = PriceModel(loaded).importances()
 
         plotting.plot_results_pdf(
             y_test_arr,
@@ -1461,7 +1369,7 @@ async def generate_report(
             output_path,
             target_name=loaded.get("target_feature", "Price"),
             model_name=loaded.get("model_name"),
-            n_train=None,
+            n_train=loaded.get("n_trained"),
             training_date=loaded.get("training_date"),
             feature_importances=importances,
         )

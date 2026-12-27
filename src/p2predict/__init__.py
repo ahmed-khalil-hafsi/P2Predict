@@ -2,8 +2,8 @@
 
 This is the public Python API. The same functionality is also exposed via
 the ``p2predict`` and ``p2predict-train`` console scripts (installed as
-entry points), and via the upcoming MCP server. Pick the surface that fits
-your workflow:
+entry points), and via the MCP server (``p2predict mcp``). Pick the surface
+that fits your workflow:
 
   • Python API (this module) — embed P2Predict in scripts, notebooks, or
     agent code.
@@ -12,26 +12,27 @@ your workflow:
 
 Typical Python usage::
 
-    import pandas as pd
-    from p2predict import auto_train, predict_interval, explain, load_model
+    import p2predict
 
-    # Train (returns a fitted pipeline ready to predict / explain).
-    data = pd.read_csv("purchases.csv")
-    features = ["Weight", "Region", "Supplier", "Size"]
-    model, info = auto_train(data, target="Price", features=features)
+    # A CSV path or a DataFrame. Picks the specs, leaves out part numbers,
+    # dates and near-copies of the price, and checks itself on every part.
+    model = p2predict.train("purchases.csv", target="Price")
+    print(model.quality()["assessment"]["headline"])
 
-    # Save and reload.
-    info.save("models/my_model.model")
-    loaded = load_model("models/my_model.model")
+    part = {"Weight": 15, "Region": "EU", "Supplier": "A", "Size": "Standard"}
+    answer = model.estimate(part)               # estimate, low, high, judgment
+    print(answer["judgment"]["say_to_user"])
 
-    # Predict on a new part.
-    new_part = pd.DataFrame([{"Weight": 15, "Region": "EU",
-                              "Supplier": "A", "Size": "Standard"}])
-    pred = loaded.predict(new_part)
+    model.check_quote(part, quote=14.20)        # is this fair?
+    model.what_if(part, {"Supplier": "B"})      # what would a switch change?
+    model.explain(part)                         # what drives the price?
+    table, summary = model.find_overpriced("rfq.csv", price_column="Quote")
 
-    # Likely range + per-feature explanation, both axiomatically grounded.
-    intervals = loaded.predict_interval(new_part, coverage=0.90)
-    explanation = loaded.explain(new_part.iloc[[0]])
+    model.save("models/parts.model")
+    model = p2predict.PriceModel.load("models/parts.model")
+
+The functions below (``auto_train``, ``predict_interval``, ``explain`` and so
+on) are the building blocks. They work on fitted scikit-learn pipelines.
 """
 
 from p2predict.explain import (
@@ -46,6 +47,7 @@ from p2predict.outliers import (
     apply_feature_outlier_policy,
     apply_outlier_policy,
 )
+from p2predict.price_model import PriceModel, train
 from p2predict.trained_model_io import (
     LoadModel as load_model,
     P2PREDICT_VERSION,
@@ -58,6 +60,9 @@ from p2predict.whatif import WhatIfResult, compute_whatif as what_if
 __version__ = P2PREDICT_VERSION.lstrip("v")
 
 __all__ = [
+    # Start here.
+    "train",
+    "PriceModel",
     # Training entry points.
     "auto_train",
     "start_training",

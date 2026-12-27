@@ -42,19 +42,21 @@ The PCB and assembly datasets are smaller (hundreds of records each is enough fo
 
 ## Reproducing this case study
 
+> **Engine note.** Every number in this case study was produced by the engine that was the default up to v1.4 (one algorithm chosen by cross-validation, checked on a fifth of the rows). From v1.5 the default is the [blend](../../TECHNICAL.md#engines), which is usually more accurate but reports accuracy differently, so the commands below pass `--engine search` to reproduce exactly what is written here. Drop that flag to see what the current default does.
+
 ```bash
 # 1. Train the component model from the battery-management-ics case study.
 #    (See case-studies/battery-management-ics/ for fetch + train.)
-p2predict-train -i case-studies/battery-management-ics/data/components.csv \
+p2predict-train --engine search -i case-studies/battery-management-ics/data/components.csv \
                 -t unit_price_1k --budget thorough
 # Save the path of the resulting model, compose.py will need it.
 
 # 2. Train the PCB cost model (data from JLCPCB / OSH Park).
-p2predict-train -i case-studies/pcba-composition/data/pcb_quotes.csv \
+p2predict-train --engine search -i case-studies/pcba-composition/data/pcb_quotes.csv \
                 -t price_per_board --budget thorough
 
 # 3. Train the assembly cost model.
-p2predict-train -i case-studies/pcba-composition/data/assembly_quotes.csv \
+p2predict-train --engine search -i case-studies/pcba-composition/data/assembly_quotes.csv \
                 -t price_per_board --budget thorough
 
 # 4. Run the composition demo. Predicts an example PCBA cost from a BOM CSV.

@@ -71,6 +71,9 @@ This variance is irreducible. Because the inputs are identical, no algorithm can
 
 ## Part 3: Under the Hood
 
+> **Engine note.** Every number in this case study was produced by the engine that was the default up to v1.4 (one algorithm chosen by cross-validation, checked on a fifth of the rows). From v1.5 the default is the [blend](../../TECHNICAL.md#engines), which is usually more accurate but reports accuracy differently, so the commands below pass `--engine search` to reproduce exactly what is written here. Drop that flag to see what the current default does.
+
+
 For the technical team, here is how the pipeline processes the DLA PUB LOG data.
 
 ### Data
@@ -129,6 +132,7 @@ python diagnose_noise.py
 
 # 5. Train the model (Log-target on due to massive price skew)
 p2predict-train \
+  --engine search \
   -i data/bolts_clean.csv \
   -t unit_price_each_usd \
   -tf "material,head_style,thread_diameter_in,length_in,thread_class,thread_series,finish,tensile_strength_psi,threads_per_inch,width_across_flats_in" \

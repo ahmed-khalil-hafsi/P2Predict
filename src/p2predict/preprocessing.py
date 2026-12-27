@@ -9,8 +9,8 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler, TargetEncoder
 
 from p2predict.outliers import IQR_MULTIPLIER, detect_outliers
 
-TREE_FAMILY = {"random_forest", "xgboost"}
-LINEAR_FAMILY = {"ridge", "lasso"}
+TREE_FAMILY = {"random_forest", "xgboost", "extra_trees"}
+LINEAR_FAMILY = {"ridge", "lasso", "log_linear"}
 
 # XGBoost handles NaN natively (it learns a default split direction), so we
 # pass NaNs straight through for it. Every other estimator we support rejects
@@ -66,6 +66,37 @@ class FeatureClipper(TransformerMixin, BaseEstimator):
                 self, "feature_names_in_",
                 [f"x{i}" for i in range(self.n_features_in_)],
             )
+        return np.asarray(input_features, dtype=object)
+
+
+class LogWhereWide(TransformerMixin, BaseEstimator):
+    """Take the log of positive numeric columns that span a wide range.
+
+    Price usually scales as a power of size, weight or capacity, which is a
+    straight line once both sides are logged. Columns that are not strictly
+    positive, or barely vary, stay as they are. Values are floored at half the
+    training minimum, so a zero in a later file can't become -infinity.
+    """
+
+    def __init__(self, min_ratio=3.0):
+        self.min_ratio = min_ratio
+
+    def fit(self, X, y=None):
+        X = np.asarray(X, dtype=float)
+        self.n_features_in_ = X.shape[1]
+        low, high = X.min(axis=0), X.max(axis=0)
+        self.log_ = (low > 0) & (high > self.min_ratio * np.maximum(low, 1e-300))
+        self.floor_ = np.where(self.log_, low / 2.0, -np.inf)
+        return self
+
+    def transform(self, X):
+        X = np.array(X, dtype=float)
+        X[:, self.log_] = np.log(np.maximum(X[:, self.log_], self.floor_[self.log_]))
+        return X
+
+    def get_feature_names_out(self, input_features=None):
+        if input_features is None:
+            input_features = [f"x{i}" for i in range(self.n_features_in_)]
         return np.asarray(input_features, dtype=object)
 
 
@@ -165,6 +196,7 @@ def build_preprocessor(numerical_cols, categorical_cols, model_family="tree",
         numerical_transformer = Pipeline(
             steps=[
                 ("impute", SimpleImputer(strategy="median")),
+                *([("log", LogWhereWide())] if model_family == "log_linear" else []),
                 ("scale", StandardScaler()),
             ]
         )

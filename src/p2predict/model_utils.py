@@ -6,6 +6,7 @@ from sklearn.compose import TransformedTargetRegressor
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, TargetEncoder
 
+from p2predict.blend import BlendRegressor
 from p2predict.domain import is_missing
 from p2predict.explain import Explanation
 from p2predict.input_checks import REAL_TEXT_VALUES
@@ -22,6 +23,9 @@ def extract_feature_info(pipeline):
 
     Works with OneHotEncoder, OrdinalEncoder, and TargetEncoder pipelines.
     """
+    if isinstance(pipeline, BlendRegressor):
+        # Its models all saw the same columns and categories.
+        pipeline = pipeline.members_[0][1]
     preprocessor = pipeline.named_steps["preprocessor"]
     feature_types: dict[str, str] = {}
     all_categories: dict[str, list] = {}
